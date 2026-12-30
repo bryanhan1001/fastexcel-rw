@@ -18,7 +18,7 @@ defaults:
 
 jobs:
   lint:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - uses: actions/checkout@v4
     - name: Set up Python
@@ -73,9 +73,16 @@ jobs:
   test:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
-        os: ["ubuntu-latest", "macos-14", "windows-latest"]
+        os: ["ubuntu-latest", "macos-15", "windows-latest"]
+        exclude:
+          - python-version: "3.9"
+            os: "ubuntu-latest"
+        include:
+          - python-version: "3.9"
+            os: "ubuntu-24.04"
     steps:
     - uses: actions/checkout@v4
     - name: Set up Python
@@ -107,11 +114,12 @@ jobs:
   check-wheel-build:
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         # Only testing the build on the smallest supported Python version
         # since we're building abi3 wheels
         python-version: ["3.9"]
-        os: ["ubuntu-latest", "macos-14", "windows-latest"]
+        os: ["ubuntu-latest", "macos-15", "windows-latest"]
         architecture: [x86-64, aarch64]
         exclude:
           - os: windows-latest
@@ -123,7 +131,7 @@ jobs:
       id: target
       if: matrix.os != 'windows-latest'
       run: |
-        TARGET=${{ matrix.os == 'macos-14' && (matrix.architecture == 'aarch64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin') || (matrix.architecture == 'aarch64' && 'aarch64-unknown-linux-gnu' || null) }}
+        TARGET=${{ matrix.os == 'macos-15' && (matrix.architecture == 'aarch64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin') || (matrix.architecture == 'aarch64' && 'aarch64-unknown-linux-gnu' || null) }}
         echo "target=$TARGET" >> $GITHUB_OUTPUT
 
     - name: build (fast)
