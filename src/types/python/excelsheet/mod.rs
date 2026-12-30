@@ -3,29 +3,34 @@ pub(crate) mod table;
 
 use calamine::{CellType, Range, Sheet as CalamineSheet, SheetVisible as CalamineSheetVisible};
 use column_info::{AvailableColumns, ColumnInfoNoDtype};
-use std::{cmp, collections::HashSet, fmt::Debug, str::FromStr};
+use std::{
+    cmp,
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    str::FromStr,
+};
 
 use arrow::{pyarrow::ToPyArrow, record_batch::RecordBatch};
 
 use pyo3::{
-    Bound, IntoPyObject, IntoPyObjectExt, PyAny, PyObject, PyResult,
-    prelude::{PyAnyMethods, Python, pyclass, pymethods},
+    prelude::{pyclass, pymethods, PyAnyMethods, Python},
     types::{PyList, PyString},
+    Bound, IntoPyObject, IntoPyObjectExt, PyAny, PyObject, PyResult,
 };
 
 use crate::{
     data::{
-        ExcelSheetData, record_batch_from_data_and_columns,
-        record_batch_from_data_and_columns_with_errors,
+        record_batch_from_data_and_columns, record_batch_from_data_and_columns_with_errors,
+        ExcelSheetData,
     },
     error::{
-        ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult, py_errors::IntoPyResult,
+        py_errors::IntoPyResult, ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult,
     },
     types::{dtype::DTypes, idx_or_name::IdxOrName},
 };
 use crate::{types::dtype::DTypeCoercion, utils::schema::get_schema_sample_rows};
 
-use self::column_info::{ColumnInfo, build_available_columns_info, finalize_column_info};
+use self::column_info::{build_available_columns_info, finalize_column_info, ColumnInfo};
 
 #[derive(Debug)]
 pub(crate) enum Header {
@@ -146,16 +151,21 @@ impl SelectedColumns {
         match self {
             SelectedColumns::All => Ok(available_columns),
             SelectedColumns::Selection(selection) => {
-                let selected_indices: Vec<usize> = selection
+                let mut idx_to_pos: HashMap<usize, usize> =
+                    HashMap::with_capacity(available_columns.len());
+                let mut name_to_pos: HashMap<&str, usize> =
+                    HashMap::with_capacity(available_columns.len());
+                for (pos, col_info) in available_columns.iter().enumerate() {
+                    idx_to_pos.entry(col_info.index()).or_insert(pos);
+                    name_to_pos.entry(col_info.name()).or_insert(pos);
+                }
+
+                let selected_positions: Vec<usize> = selection
                     .iter()
                     .map(|selected_column| {
                         match selected_column {
-                            IdxOrName::Idx(index) => available_columns
-                                .iter()
-                                .position(|col_info| &col_info.index() == index),
-                            IdxOrName::Name(name) => available_columns
-                                .iter()
-                                .position(|col_info| col_info.name() == name.as_str()),
+                            IdxOrName::Idx(index) => idx_to_pos.get(index).copied(),
+                            IdxOrName::Name(name) => name_to_pos.get(name.as_str()).copied(),
                         }
                         .ok_or_else(|| {
                             FastExcelErrorKind::ColumnNotFound(selected_column.clone()).into()
@@ -164,24 +174,15 @@ impl SelectedColumns {
                     })
                     .collect::<FastExcelResult<_>>()?;
 
-                // We need to sort `available_columns` based on the order of the provided selection.
-                // First, we associated every element in the Vec with its position in the selection,
-                // and we filter out unselected columns
-                let mut cols: Vec<(usize, ColumnInfoNoDtype)> = available_columns
-                    .into_iter()
-                    .enumerate()
-                    .filter_map(|(idx, elem)| {
-                        selected_indices
-                            .iter()
-                            .position(|selected_idx| *selected_idx == idx)
-                            .map(|position| (position, elem))
-                    })
-                    .collect();
-                // Then, we sort the columns based on their position in the selection
-                cols.sort_by_key(|(pos, _elem)| *pos);
-
-                // And finally, we drop the positions
-                Ok(cols.into_iter().map(|(_pos, elem)| elem).collect())
+                let mut slots: Vec<Option<ColumnInfoNoDtype>> =
+                    available_columns.into_iter().map(Some).collect();
+                let mut cols = Vec::with_capacity(selected_positions.len());
+                for pos in selected_positions {
+                    if let Some(col) = slots[pos].take() {
+                        cols.push(col);
+                    }
+                }
+                Ok(cols)
             }
             SelectedColumns::DynamicSelection(use_col_func) => Python::with_gil(|py| {
                 available_columns
@@ -207,11 +208,6 @@ impl SelectedColumns {
         }
     }
 
-    const ALPHABET: [char; 26] = [
-        'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R',
-        'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
-    ];
-
     fn col_idx_for_col_as_letter(col: &str) -> FastExcelResult<usize> {
         use FastExcelErrorKind::InvalidParameters;
 
@@ -222,37 +218,25 @@ impl SelectedColumns {
             .into());
         }
 
-        col.chars()
-            //  iterating over all chars reversed, to have a power based on their rank
-            .rev()
-            .enumerate()
-            //  Parses every char, checks its position and returns its numeric equivalent based on
-            //  its rank. For example, AB becomes 27 (26 + 1)
-            .map(|(idx, col_chr)| {
-                let pos_in_alphabet = Self::ALPHABET
-                    .iter()
-                    .position(|chr| chr == &col_chr)
-                    .ok_or_else(|| {
-                        FastExcelError::from(InvalidParameters(format!(
-                            "Char is not a valid column name: {col_chr}"
-                        )))
-                    })?;
-
-                Ok(match idx {
-                    // in case it's the last char, just return its position
-                    0 => pos_in_alphabet,
-                    // otherwise, 26^idx * (position + 1)
-                    // For example, CBA is 2081:
-                    // A -> 0
-                    // B -> 26 (53^1 * (1 + 1))
-                    // C -> 2028 (26^2 * (2 + 1))
-                    _ => 26usize.pow(idx as u32) * (pos_in_alphabet + 1),
-                })
-            })
-            // Sums all previously obtained ranks
-            .try_fold(0usize, |acc, elem_result| {
-                elem_result.map(|elem| acc + elem)
-            })
+        let mut acc: usize = 0;
+        for col_chr in col.chars() {
+            if !col_chr.is_ascii_uppercase() {
+                return Err(InvalidParameters(format!(
+                    "Char is not a valid column name: {col_chr}"
+                ))
+                .into());
+            }
+            let digit = (col_chr as usize) - ('A' as usize) + 1;
+            acc = acc
+                .checked_mul(26)
+                .and_then(|v| v.checked_add(digit))
+                .ok_or_else(|| {
+                    FastExcelError::from(InvalidParameters(format!(
+                        "Column name overflows index: {col}"
+                    )))
+                })?;
+        }
+        Ok(acc - 1)
     }
 
     fn col_indices_for_letter_range(col_range: &str) -> FastExcelResult<Vec<usize>> {
@@ -324,8 +308,8 @@ impl TryFrom<Option<&Bound<'_, PyAny>>> for SelectedColumns {
                     py_str.parse()
                 } else if let Ok(py_list) = py_any.downcast::<PyList>() {
                     py_list.try_into()
-                } else if let Ok(py_function) = py_any.extract::<PyObject>() {
-                    Ok(Self::DynamicSelection(py_function))
+                } else if py_any.is_callable() {
+                    Ok(Self::DynamicSelection(py_any.clone().unbind()))
                 } else {
                     Err(FastExcelErrorKind::InvalidParameters(format!(
                         "unsupported object type {object_type}",
@@ -478,14 +462,27 @@ impl ExcelSheet {
             AvailableColumns::Pending(selected_columns) => {
                 let available_columns_info =
                     build_available_columns_info(&self.data, selected_columns, &self.header)?;
-                let final_info = finalize_column_info(
-                    available_columns_info,
-                    self.data(),
-                    self.offset(),
-                    self.limit(),
-                    self.dtypes.as_ref(),
-                    &self.dtype_coercion,
-                )?;
+                let selected_by_idx: HashMap<usize, &ColumnInfo> = self
+                    .selected_columns
+                    .iter()
+                    .map(|col| (col.index(), col))
+                    .collect();
+                let sample_limit = self.schema_sample_rows();
+                let offset = self.offset();
+                let mut final_info = Vec::with_capacity(available_columns_info.len());
+                for col_info in available_columns_info {
+                    if let Some(&existing) = selected_by_idx.get(&col_info.index()) {
+                        final_info.push(existing.clone());
+                    } else {
+                        final_info.push(col_info.finish(
+                            self.data(),
+                            offset,
+                            sample_limit,
+                            self.dtypes.as_ref(),
+                            &self.dtype_coercion,
+                        )?);
+                    }
+                }
                 AvailableColumns::Loaded(final_info)
             }
             AvailableColumns::Loaded(_) => return Ok(()),
@@ -503,10 +500,7 @@ impl ExcelSheet {
     pub(crate) fn limit(&self) -> usize {
         let upper_bound = self.data.height();
         if let Some(n_rows) = self.pagination.n_rows {
-            let limit = self.offset() + n_rows;
-            if limit < upper_bound {
-                return limit;
-            }
+            return cmp::min(self.offset().saturating_add(n_rows), upper_bound);
         }
 
         upper_bound
@@ -543,7 +537,7 @@ impl ExcelSheet {
     #[getter]
     pub fn height(&mut self) -> usize {
         self.height.unwrap_or_else(|| {
-            let height = self.limit() - self.offset();
+            let height = self.limit().saturating_sub(self.offset());
             self.height = Some(height);
             height
         })
@@ -552,7 +546,7 @@ impl ExcelSheet {
     #[getter]
     pub fn total_height(&mut self) -> usize {
         self.total_height.unwrap_or_else(|| {
-            let total_height = self.data.height() - self.header.offset();
+            let total_height = self.data.height().saturating_sub(self.header.offset());
             self.total_height = Some(total_height);
             total_height
         })
@@ -592,7 +586,7 @@ impl ExcelSheet {
     }
 
     pub fn to_arrow<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        RecordBatch::try_from(self)
+        py.allow_threads(|| RecordBatch::try_from(self))
             .with_context(|| {
                 format!(
                     "could not create RecordBatch from sheet \"{}\"",
@@ -617,18 +611,21 @@ impl ExcelSheet {
         let offset = self.offset();
         let limit = self.limit();
 
-        let (rb, errors) = record_batch_from_data_and_columns_with_errors(
-            &self.selected_columns,
-            self.data(),
-            offset,
-            limit,
-        )
-        .with_context(|| {
-            format!(
-                "could not create RecordBatch from sheet \"{}\"",
-                self.name()
-            )
-        })?;
+        let (rb, errors) = py
+            .allow_threads(|| {
+                record_batch_from_data_and_columns_with_errors(
+                    &self.selected_columns,
+                    self.data(),
+                    offset,
+                    limit,
+                )
+            })
+            .with_context(|| {
+                format!(
+                    "could not create RecordBatch from sheet \"{}\"",
+                    self.name()
+                )
+            })?;
 
         let rb = rb
             .to_pyarrow(py)
@@ -791,5 +788,25 @@ mod tests {
                 _ => panic!("Expected error to be InvalidParameters, got {err:?}"),
             }
         })
+    }
+
+    #[test]
+    fn selected_columns_from_overflowing_letter_range() {
+        Python::with_gil(|py| {
+            let input = PyString::new(py, "AAAAAAAAAAAAAAAAAAAA");
+            let err = TryInto::<SelectedColumns>::try_into(Some(input.as_ref()))
+                .expect_err("expected overflow error");
+            assert!(matches!(err.kind, FastExcelErrorKind::InvalidParameters(_)));
+        });
+    }
+
+    #[test]
+    fn selected_columns_from_non_callable_object() {
+        Python::with_gil(|py| {
+            let input = 42i64.into_pyobject(py).unwrap();
+            let err = TryInto::<SelectedColumns>::try_into(Some(input.as_any()))
+                .expect_err("expected unsupported object error");
+            assert!(matches!(err.kind, FastExcelErrorKind::InvalidParameters(_)));
+        });
     }
 }

@@ -12,7 +12,7 @@ pub(crate) fn get_schema_sample_rows(
 ) -> usize {
     // Checking how many rows we want to use to determine the dtype for a column. If sample_rows is
     // not provided, we sample limit rows, i.e on the entire column
-    let sample_rows = offset + sample_rows.unwrap_or(limit);
+    let sample_rows = offset.saturating_add(sample_rows.unwrap_or(limit));
     // If sample_rows is higher than the sheet's limit, use the limit instead
     min(sample_rows, limit)
 }

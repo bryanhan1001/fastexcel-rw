@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import typing
-from typing import Callable, Literal
+from types import TracebackType
+from typing import Any, Callable, Literal, Sequence
 
 import pyarrow as pa
 
@@ -120,6 +121,12 @@ class _ExcelTable:
         """The dtypes specified for the table"""
     def to_arrow(self) -> pa.RecordBatch:
         """Converts the table to a pyarrow `RecordBatch`"""
+    def to_arrow_with_errors(self) -> tuple[pa.RecordBatch, CellErrors]:
+        """Converts the table to a pyarrow `RecordBatch` with error information.
+
+        Stores the positions of any values that cannot be parsed as the specified type and were
+        therefore converted to None.
+        """
 
 class _ExcelReader:
     """A class representing an open Excel file and allowing to read its sheets"""
@@ -204,6 +211,46 @@ class _ExcelReader:
     def sheet_names(self) -> list[str]: ...
     def table_names(self, sheet_name: str | None = None) -> list[str]: ...
 
+class ExcelWriter:
+    def __init__(self, file_path: str, *, constant_memory: bool = False) -> None: ...
+    def write_sheet_data(
+        self,
+        data: Sequence[Sequence[Any]],
+        sheet_name: str,
+        headers: list[str] | None = None,
+    ) -> None: ...
+    def write_arrow(
+        self,
+        data: pa.RecordBatch | pa.Table,
+        sheet_name: str,
+        *,
+        include_headers: bool = True,
+    ) -> None: ...
+    def write_dataframe(
+        self,
+        df: Any,
+        sheet_name: str,
+        index: bool | None = None,
+    ) -> None: ...
+    def save(self) -> None: ...
+    def save_to_buffer(self) -> bytes: ...
+    def close(self) -> None: ...
+    def __enter__(self) -> ExcelWriter: ...
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None = None,
+        exc_val: BaseException | None = None,
+        exc_tb: TracebackType | None = None,
+    ) -> bool: ...
+    def is_open(self) -> bool: ...
+    @property
+    def sheet_names(self) -> list[str]: ...
+    @property
+    def file_path(self) -> str: ...
+
+def create_excel_writer(file_path: str, *, constant_memory: bool = False) -> ExcelWriter:
+    """Creates a new Excel writer"""
+
 def read_excel(source: str | bytes) -> _ExcelReader:
     """Reads an excel file and returns an ExcelReader"""
 
@@ -219,3 +266,4 @@ class SheetNotFoundError(FastExcelError): ...
 class ColumnNotFoundError(FastExcelError): ...
 class ArrowError(FastExcelError): ...
 class InvalidParametersError(FastExcelError): ...
+class InternalError(FastExcelError): ...

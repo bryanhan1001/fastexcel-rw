@@ -103,3 +103,18 @@ def test_load_table(path: str) -> None:
     assert isinstance(pl_df, pl.DataFrame)
     pl_assert_frame_equal(pl_df, expected_pl)
     pd_assert_frame_equal(table_eager.to_pandas(), expected_pd)
+
+
+@pytest.mark.parametrize("path", ("sheet-with-tables.xlsx",))
+def test_table_to_arrow_with_errors(path: str) -> None:
+    excel_reader = fastexcel_rw.read_excel(path_for_fixture(path))
+    users_tbl = excel_reader.load_table("users")
+    rb, cell_errors = users_tbl.to_arrow_with_errors()
+    assert rb.num_rows == 3
+    assert cell_errors is None
+
+    users_tbl_bad = excel_reader.load_table("users", dtypes={"FirstName": "int"})
+    rb_bad, cell_errors_bad = users_tbl_bad.to_arrow_with_errors()
+    assert rb_bad["FirstName"].to_pylist() == [None, None, None]
+    assert cell_errors_bad is not None
+    assert len(cell_errors_bad.errors) == 3

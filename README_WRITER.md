@@ -1,100 +1,108 @@
-# fastexcel Writer Feature
+# fastexcel-rw Writer Feature
 
-fastexcel now supports Excel file writing! 🎉
+fastexcel-rw supports high-performance Excel file writing via `rust_xlsxwriter`!
 
 ## Installation
 
-To use the writer feature, install fastexcel with the `writer` feature:
+The `writer` feature is enabled by default when installing from source or building wheels:
 
 ```bash
-pip install fastexcel[writer]
+maturin develop
+```
+
+To build without writer support:
+
+```bash
+maturin build --no-default-features --features pyo3/extension-module
 ```
 
 ## Features
 
-- ✅ **High Performance Writing**: Built on `rust_xlsxwriter` library
-- ✅ **Multiple Data Types**: Support for strings, numbers, booleans, dates, etc.
-- ✅ **Multiple Worksheets**: Create multiple worksheets
-- ✅ **pandas Integration**: Write directly from DataFrames
-- ✅ **Type Safety**: Memory safety guaranteed by Rust
-- ✅ **Simple API**: Easy-to-use Python interface
+- **High Performance Writing**: Built on `rust_xlsxwriter` with zero-copy PyArrow columnar export and GIL release
+- **Multiple Data Types**: Strings, numbers, booleans, `datetime.date`, `datetime.datetime`, `datetime.time`, and nulls
+- **Multiple Worksheets**: Create and manage multiple worksheets with Excel validation rules
+- **DataFrame & Arrow Integration**: Direct writing from pandas DataFrames, Polars DataFrames, PyArrow Tables, and PyArrow RecordBatches
+- **In-Memory Output**: `save_to_buffer()` returns `.xlsx` bytes directly
+- **Context Manager**: Supports `with create_writer(path) as writer:`
 
 ## Basic Usage
 
 ### Create Simple Excel File
 
 ```python
-from fastexcel import create_excel_writer
+from fastexcel_rw import create_writer
 
-# Create writer
-writer = create_excel_writer("output.xlsx")
-
-# Prepare data
-data = [
-    ["Alice", 25, True],
-    ["Bob", 30, False],
-    ["Charlie", 35, True]
-]
-headers = ["Name", "Age", "Active"]
-
-# Write data
-writer.write_sheet_data(data, "Sheet1", headers)
-
-# Save file
-writer.save()
+with create_writer("output.xlsx") as writer:
+    data = [
+        ["Alice", 25, True],
+        ["Bob", 30, False],
+        ["Charlie", 35, True],
+    ]
+    headers = ["Name", "Age", "Active"]
+    writer.write_sheet_data(data, "Sheet1", headers)
 ```
 
 ### Write Multiple Worksheets
 
 ```python
-from fastexcel import create_excel_writer
+from fastexcel_rw import create_writer
 
-writer = create_excel_writer("multi_sheet.xlsx")
+with create_writer("multi_sheet.xlsx") as writer:
+    employee_data = [
+        ["Alice", "Engineer", 8500],
+        ["Bob", "Designer", 7500],
+    ]
+    writer.write_sheet_data(employee_data, "Employees", ["Name", "Position", "Salary"])
 
-# First worksheet
-employee_data = [
-    ["Alice", "Engineer", 8500],
-    ["Bob", "Designer", 7500]
-]
-writer.write_sheet_data(employee_data, "Employees", ["Name", "Position", "Salary"])
-
-# Second worksheet
-sales_data = [
-    ["2024-01", 1200, 25.99],
-    ["2024-02", 1500, 26.50]
-]
-writer.write_sheet_data(sales_data, "Sales", ["Month", "Volume", "Price"])
-
-writer.save()
+    sales_data = [
+        ["2024-01", 1200, 25.99],
+        ["2024-02", 1500, 26.50],
+    ]
+    writer.write_sheet_data(sales_data, "Sales", ["Month", "Volume", "Price"])
 ```
 
-### Write from pandas DataFrame
+### Write from pandas, Polars, or PyArrow
 
 ```python
 import pandas as pd
-from fastexcel import create_excel_writer
+import pyarrow as pa
+from fastexcel_rw import create_writer
 
-# Create DataFrame
-df = pd.DataFrame({
-    'Product': ['A', 'B', 'C'],
-    'Price': [10.5, 20.0, 15.75],
-    'In_Stock': [True, False, True]
-})
+df = pd.DataFrame(
+    {
+        "Product": ["A", "B", "C"],
+        "Price": [10.5, 20.0, 15.75],
+        "In_Stock": [True, False, True],
+    }
+)
 
-# Write to Excel
-writer = create_excel_writer("from_dataframe.xlsx")
-writer.write_dataframe(df, "Products")
-writer.save()
+with create_writer("from_dataframe.xlsx") as writer:
+    writer.write_dataframe(df, "Products")
+    writer.write_dataframe(df, "WithIndex", index=True)
+    writer.write_arrow(pa.Table.from_pandas(df), "FromArrow")
+```
+
+### Save to Bytes Buffer
+
+```python
+from fastexcel_rw import create_writer, read_excel
+
+writer = create_writer("unused.xlsx")
+writer.write_sheet_data([["Alice", 25]], "Sheet1", ["Name", "Age"])
+xlsx_bytes = writer.save_to_buffer()
+
+reader = read_excel(xlsx_bytes)
 ```
 
 ## API Reference
 
-### `create_excel_writer(file_path)`
+### `create_writer(file_path, *, constant_memory=False)`
 
 Create a new Excel writer.
 
 **Parameters:**
-- `file_path`: Output file path (string or Path object)
+- `file_path`: Output file path (`str` or `Path`, expands `~`)
+- `constant_memory`: Enable streaming constant-memory mode for very large worksheets (default `False`)
 
 **Returns:** `ExcelWriter` instance
 
@@ -102,89 +110,60 @@ Create a new Excel writer.
 
 #### `write_sheet_data(data, sheet_name, headers=None)`
 
-Write 2D list data to specified worksheet.
+Write 2D sequence data (lists or tuples) to the specified worksheet.
 
-**Parameters:**
-- `data`: 2D list, each sublist represents a row of data
-- `sheet_name`: Worksheet name
-- `headers`: Optional column headers list
+#### `write_arrow(data, sheet_name, *, include_headers=True)`
+
+Write a `pyarrow.RecordBatch` or `pyarrow.Table` directly without Python row boxing (releases the GIL).
 
 #### `write_dataframe(df, sheet_name, index=None)`
 
-Write data from pandas DataFrame.
-
-**Parameters:**
-- `df`: pandas DataFrame
-- `sheet_name`: Worksheet name
-- `index`: Whether to include index (not implemented yet)
+Write data from a pandas DataFrame, Polars DataFrame, PyArrow Table, or PyArrow RecordBatch.
+When `index=True` for pandas, the index is placed as the first column.
 
 #### `save()`
 
-Save the Excel file.
+Save the Excel file to disk (releases the GIL). On failure, the workbook remains open for retry.
+
+#### `save_to_buffer()`
+
+Save the workbook to an in-memory `bytes` buffer (releases the GIL).
 
 #### `close()`
 
 Close the writer (equivalent to `save()`).
 
-## Supported Data Types
+#### Context Manager (`__enter__` / `__exit__`)
+
+Saves automatically on normal exit; discards the workbook without writing on exception.
+
+## Supported Data Types (`write_sheet_data`)
 
 | Python Type | Excel Type | Description |
 |-------------|-----------|-------------|
+| `None` | Empty | Empty cell |
+| `bool` | Boolean | `True` / `False` |
 | `str` | Text | String data |
 | `int` | Number | Integer |
-| `float` | Number | Float |
-| `bool` | Boolean | True/False |
-| `None` | Empty | Empty cell |
-| Others | Text | Convert to string |
-
-## Performance Comparison
-
-Writing performance based on `rust_xlsxwriter` is excellent:
-
-- **3.8x faster than Python xlsxwriter**
-- **9.4x faster than openpyxl**
-- **More memory efficient**
+| `float` | Number / Empty | Float (`NaN` skipped as empty) |
+| `datetime.datetime` | Datetime | Formatted as `yyyy-mm-dd hh:mm:ss` |
+| `datetime.date` | Date | Formatted as `yyyy-mm-dd` |
+| `datetime.time` | Time | Formatted as `hh:mm:ss` |
+| Others | Text | Converted via `str()` |
 
 ## Combining with Reading Functionality
 
-fastexcel's reading and writing features work perfectly together:
-
 ```python
-from fastexcel import read_excel, create_excel_writer
+from fastexcel_rw import create_writer, read_excel
 
-# Read existing file
 reader = read_excel("input.xlsx")
-sheet = reader.load_sheet_by_name("Data")
-df = sheet.to_pandas()
+df = reader.load_sheet_by_name("Data").to_pandas()
+df["New_Column"] = df["Value"] * 2
 
-# Process data
-df['New_Column'] = df['Value'] * 2
-
-# Write new file
-writer = create_excel_writer("processed.xlsx")
-writer.write_dataframe(df, "Processed_Data")
-writer.save()
+with create_writer("processed.xlsx") as writer:
+    writer.write_dataframe(df, "Processed_Data")
 ```
 
 ## Complete Example
 
 See `examples/writer_example.py` for complete usage examples.
-
-## Notes
-
-1. **Optional Feature**: Writing functionality is optional and requires explicit installation of the `writer` feature
-2. **Create New Files Only**: Currently doesn't support modifying existing Excel files
-3. **Basic Formatting**: Currently supports basic data writing, more formatting options will be added in future versions
-
-## Future Plans
-
-- [ ] Cell formatting (font, color, borders, etc.)
-- [ ] Formula support
-- [ ] Chart support
-- [ ] Data validation
-- [ ] Conditional formatting
-- [ ] More data type support (dates, times, etc.)
-
-## Contributing
-
-Welcome to submit Issues and Pull Requests to improve the writing functionality! 

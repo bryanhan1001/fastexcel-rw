@@ -7,13 +7,13 @@ mod utils;
 #[cfg(feature = "writer")]
 mod writer;
 
-use error::{ErrorContext, py_errors};
+use error::{py_errors, ErrorContext};
 use pyo3::prelude::*;
 use types::python::{
-    ExcelReader, ExcelSheet,
     excelsheet::column_info::{ColumnInfo, ColumnInfoNoDtype},
     excelsheet::{CellError, CellErrors},
     table::ExcelTable,
+    ExcelReader, ExcelSheet,
 };
 
 // 条件导入写入相关类型
@@ -22,15 +22,16 @@ use writer::ExcelWriter;
 
 /// Reads an excel file and returns an object allowing to access its sheets and a bit of metadata
 #[pyfunction]
-fn read_excel(source: &Bound<'_, PyAny>) -> PyResult<ExcelReader> {
+fn read_excel(py: Python<'_>, source: &Bound<'_, PyAny>) -> PyResult<ExcelReader> {
     use py_errors::IntoPyResult;
 
     if let Ok(path) = source.extract::<String>() {
-        ExcelReader::try_from_path(&path)
+        py.allow_threads(|| ExcelReader::try_from_path(&path))
             .with_context(|| format!("could not load excel file at {path}"))
             .into_pyresult()
     } else if let Ok(bytes) = source.extract::<&[u8]>() {
-        ExcelReader::try_from(bytes)
+        let owned_bytes = bytes.to_vec();
+        py.allow_threads(|| ExcelReader::try_from_bytes(owned_bytes))
             .with_context(|| "could not load excel file for those bytes")
             .into_pyresult()
     } else {
@@ -65,14 +66,14 @@ fn _fastexcel(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ExcelSheet>()?;
     m.add_class::<ExcelReader>()?;
     m.add_class::<ExcelTable>()?;
-    
+
     // 添加写入功能支持
     #[cfg(feature = "writer")]
     {
         m.add_class::<ExcelWriter>()?;
         m.add_function(wrap_pyfunction!(writer::create_excel_writer, m)?)?;
     }
-    
+
     m.add("__version__", get_version())?;
 
     // errors
@@ -104,10 +105,7 @@ fn _fastexcel(m: &Bound<'_, PyModule>) -> PyResult<()> {
             "InvalidParametersError",
             py.get_type::<py_errors::InvalidParametersError>(),
         ),
-        (
-            "InternalError",
-            py.get_type::<py_errors::InternalError>(),
-        ),
+        ("InternalError", py.get_type::<py_errors::InternalError>()),
     ]
     .into_iter()
     .try_for_each(|(exc_name, exc_type)| m.add(exc_name, exc_type))

@@ -1,16 +1,20 @@
-use std::{fmt::Display, str::FromStr};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Display,
+    str::FromStr,
+};
 
 use arrow::datatypes::Field;
 use calamine::DataType;
-use pyo3::{PyResult, pyclass, pymethods};
+use pyo3::{pyclass, pymethods, PyResult};
 
 use crate::{
     data::ExcelSheetData,
     error::{
-        ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult, py_errors::IntoPyResult,
+        py_errors::IntoPyResult, ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult,
     },
     types::{
-        dtype::{DType, DTypeCoercion, DTypes, get_dtype_for_column},
+        dtype::{get_dtype_for_column, DType, DTypeCoercion, DTypes},
         idx_or_name::IdxOrName,
     },
 };
@@ -40,13 +44,19 @@ impl FromStr for ColumnNameFrom {
     }
 }
 
-impl Display for ColumnNameFrom {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl ColumnNameFrom {
+    pub(crate) const fn as_str(&self) -> &'static str {
+        match self {
             ColumnNameFrom::Provided => "provided",
             ColumnNameFrom::LookedUp => "looked_up",
             ColumnNameFrom::Generated => "generated",
-        })
+        }
+    }
+}
+
+impl Display for ColumnNameFrom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -58,14 +68,20 @@ pub(crate) enum DTypeFrom {
     Guessed,
 }
 
-impl Display for DTypeFrom {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl DTypeFrom {
+    pub(crate) const fn as_str(&self) -> &'static str {
+        match self {
             DTypeFrom::ProvidedForAll => "provided_for_all",
             DTypeFrom::ProvidedByIndex => "provided_by_index",
             DTypeFrom::ProvidedByName => "provided_by_name",
             DTypeFrom::Guessed => "guessed",
-        })
+        }
+    }
+}
+
+impl Display for DTypeFrom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -165,8 +181,8 @@ impl ColumnInfo {
     }
     /// `fastexcel.DType`. The dtype of the column
     #[getter(dtype)]
-    fn get_dtype(&self) -> String {
-        self.dtype.to_string()
+    fn get_dtype(&self) -> &'static str {
+        self.dtype.as_str()
     }
 
     /// `fastexcel.ColumnNameFrom`. How the name of the column was determined.
@@ -177,8 +193,8 @@ impl ColumnInfo {
     /// - `"generated"`: The column name was generated from the column index, either because
     ///                  `header_row` was `None`, or because it could not be looked up
     #[getter(column_name_from)]
-    fn get_colum_name_from(&self) -> String {
-        self.column_name_from.to_string()
+    fn get_colum_name_from(&self) -> &'static str {
+        self.column_name_from.as_str()
     }
 
     /// `fastexcel.DTypeFrom`. How the dtype of the column was determined.
@@ -188,8 +204,8 @@ impl ColumnInfo {
     /// - `"provided_by_name"`: The dtype was specified via the column name
     /// - `"guessed"`: The dtype was determined from the content of the column
     #[getter(dtype_from)]
-    fn get_dtype_from(&self) -> String {
-        self.dtype_from.to_string()
+    fn get_dtype_from(&self) -> &'static str {
+        self.dtype_from.as_str()
     }
 
     pub fn __repr__(&self) -> String {
@@ -250,7 +266,7 @@ impl ColumnInfoNoDtype {
         &self.name
     }
 
-    pub(super) fn index(&self) -> usize {
+    pub(crate) fn index(&self) -> usize {
         self.index
     }
 
@@ -268,13 +284,13 @@ impl ColumnInfoNoDtype {
                     DTypes::All(dtype) => Some((*dtype, DTypeFrom::ProvidedForAll)),
                     DTypes::Map(dtypes) => {
                         // if we have dtypes, look the dtype up by index, and fall back on a lookup by name
-                        // (done in this order because copying an usize is cheaper than cloning a string)
-                        if let Some(dtype) = dtypes.get(&self.index.into()) {
-                            Some((*dtype, DTypeFrom::ProvidedByIndex))
+                        // (done in this order because copying an usize is cheaper than hashing a string)
+                        if let Some(dtype) = dtypes.get_by_idx(self.index) {
+                            Some((dtype, DTypeFrom::ProvidedByIndex))
                         } else {
                             dtypes
-                                .get(&self.name.clone().into())
-                                .map(|dtype| (*dtype, DTypeFrom::ProvidedByName))
+                                .get_by_name(&self.name)
+                                .map(|dtype| (dtype, DTypeFrom::ProvidedByName))
                         }
                     }
                 }
@@ -287,7 +303,7 @@ impl ColumnInfoNoDtype {
             })
     }
 
-    pub(super) fn finish<D: CalamineDataProvider>(
+    pub(crate) fn finish<D: CalamineDataProvider>(
         self,
         data: &D,
         start_row: usize,
@@ -412,28 +428,24 @@ fn column_info_from_header<D: CalamineDataProvider>(
                         })
                         .collect::<FastExcelResult<Vec<_>>>()?;
 
-                Ok((0..width)
-                    .map(|col_idx| {
-                        let provided_name_opt = if let Some(pos_in_names) =
-                            selected_indices.iter().position(|idx| idx == &col_idx)
-                        {
-                            names.get(pos_in_names).cloned()
-                        } else {
-                            None
-                        };
+                let mut idx_to_name: HashMap<usize, &str> =
+                    HashMap::with_capacity(selected_indices.len());
+                for (idx, name) in selected_indices.iter().zip(names.iter()) {
+                    idx_to_name.entry(*idx).or_insert(name.as_str());
+                }
 
-                        match provided_name_opt {
-                            Some(provided_name) => ColumnInfoNoDtype::new(
-                                provided_name,
-                                col_idx,
-                                ColumnNameFrom::Provided,
-                            ),
-                            None => ColumnInfoNoDtype::new(
-                                format!("__UNNAMED__{col_idx}"),
-                                col_idx,
-                                ColumnNameFrom::Generated,
-                            ),
-                        }
+                Ok((0..width)
+                    .map(|col_idx| match idx_to_name.get(&col_idx) {
+                        Some(&provided_name) => ColumnInfoNoDtype::new(
+                            provided_name.to_owned(),
+                            col_idx,
+                            ColumnNameFrom::Provided,
+                        ),
+                        None => ColumnInfoNoDtype::new(
+                            format!("__UNNAMED__{col_idx}"),
+                            col_idx,
+                            ColumnNameFrom::Generated,
+                        ),
                     })
                     .collect())
             } else {
@@ -467,39 +479,29 @@ pub(crate) fn build_available_columns_info<D: CalamineDataProvider>(
 }
 
 fn set_aliases_for_columns_info(columns_info: Vec<ColumnInfoNoDtype>) -> Vec<ColumnInfoNoDtype> {
-    let mut aliased_column_names = Vec::with_capacity(columns_info.len());
+    let mut seen: HashSet<String> = HashSet::with_capacity(columns_info.len());
+    let mut next_suffix: HashMap<String, usize> = HashMap::new();
+
     columns_info
         .into_iter()
         .map(|mut column_info_builder| {
-            // Setting the right alias for every column
-            let alias = alias_for_name(column_info_builder.name(), &aliased_column_names);
-            if alias != column_info_builder.name() {
-                column_info_builder = column_info_builder.with_name(alias.clone());
+            let base = column_info_builder.name();
+            if !seen.contains(base) {
+                seen.insert(base.to_owned());
+                column_info_builder
+            } else {
+                let counter = next_suffix.entry(base.to_owned()).or_insert(1);
+                loop {
+                    let candidate = format!("{base}_{}", *counter);
+                    *counter += 1;
+                    if seen.insert(candidate.clone()) {
+                        column_info_builder = column_info_builder.with_name(candidate);
+                        break column_info_builder;
+                    }
+                }
             }
-            aliased_column_names.push(alias);
-            column_info_builder
         })
         .collect()
-}
-
-fn alias_for_name(name: &str, existing_names: &[String]) -> String {
-    #[inline]
-    fn rec(name: &str, existing_names: &[String], depth: usize) -> String {
-        let alias = if depth == 0 {
-            name.to_owned()
-        } else {
-            format!("{name}_{depth}")
-        };
-        match existing_names
-            .iter()
-            .any(|existing_name| existing_name == &alias)
-        {
-            true => rec(name, existing_names, depth + 1),
-            false => alias,
-        }
-    }
-
-    rec(name, existing_names, 0)
 }
 
 /// Turns `ColumnInfoNoDtype` into `ColumnInfo`. This will determine the right dtype when needed

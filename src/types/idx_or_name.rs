@@ -1,9 +1,9 @@
 use pyo3::{
-    Bound, FromPyObject, IntoPyObject, IntoPyObjectExt, PyAny, PyResult, Python,
-    prelude::PyAnyMethods,
+    prelude::PyAnyMethods, Bound, FromPyObject, IntoPyObject, IntoPyObjectExt, PyAny, PyResult,
+    Python,
 };
 
-use crate::error::{FastExcelError, FastExcelErrorKind, FastExcelResult, py_errors::IntoPyResult};
+use crate::error::{py_errors::IntoPyResult, FastExcelError, FastExcelErrorKind, FastExcelResult};
 
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
 pub enum IdxOrName {

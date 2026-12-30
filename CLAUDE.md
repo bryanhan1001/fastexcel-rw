@@ -62,11 +62,11 @@ make format                   # Both Rust and Python
 
 ## Important Notes
 
-1. **Writer feature is optional**: Must compile with `-F writer` or `--features writer` flag. Python imports gracefully handle absence with `_WRITER_AVAILABLE` flag.
+1. **Writer feature is enabled by default**: Default builds include `writer` (`--features writer`). Python imports gracefully handle builds with `--no-default-features` via `_WRITER_AVAILABLE`.
 
 2. **abi3 wheels**: Built once per platform, works across Python 3.9-3.13.
 
-3. **Rust edition 2024**: Requires Rust 1.85.0+.
+3. **Rust edition 2021**: Requires Rust 1.85.0+.
 
 4. **Tests require special feature**: Rust tests use `--features tests` which enables `pyo3/auto-initialize` (see Cargo.toml comment about PyO3 testing limitations).
 

@@ -2,14 +2,14 @@
 
 # Commands
 ## Python
-ruff	= ruff check python/ *.py
-format	= ruff format python/ *.py
-mypy	= mypy python/ *.py
+ruff	= ruff check python/ examples/
+format	= ruff format python/ examples/
+mypy	= mypy python/
 pytest	= pytest -v
 ## Rust
-clippy		= cargo clippy
+clippy		= cargo clippy --no-default-features --features tests,writer --all-targets
 fmt		= cargo fmt
-cargo-test	= cargo test --no-default-features --features tests
+cargo-test	= cargo test --no-default-features --features tests,writer
 ## Docs
 pdoc	= pdoc -o docs python/fastexcel_rw
 

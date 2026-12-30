@@ -42,7 +42,7 @@ from ._fastexcel import read_excel as _read_excel
 
 # 条件导入写入功能
 try:
-    from ._fastexcel import ExcelWriter, create_excel_writer  # type: ignore[attr-defined]
+    from ._fastexcel import ExcelWriter, create_excel_writer
 
     _WRITER_AVAILABLE = True
 except ImportError:
@@ -52,14 +52,16 @@ except ImportError:
     class ExcelWriter:  # type: ignore[no-redef]
         pass
 
-    def create_excel_writer(file_path: str) -> ExcelWriter:
+    def create_excel_writer(file_path: str, *, constant_memory: bool = False) -> ExcelWriter:
         raise ImportError("Writer functionality not available")
 
 
 DType = Literal["null", "int", "float", "string", "boolean", "datetime", "date", "duration"]
 DTypeMap: TypeAlias = "dict[str | int, DType]"
 ColumnNameFrom: TypeAlias = Literal["provided", "looked_up", "generated"]
-DTypeFrom: TypeAlias = Literal["provided_by_index", "provided_by_name", "guessed"]
+DTypeFrom: TypeAlias = Literal[
+    "provided_for_all", "provided_by_index", "provided_by_name", "guessed"
+]
 SheetVisible: TypeAlias = Literal["visible", "hidden", "veryhidden"]
 
 
@@ -203,6 +205,17 @@ class ExcelTable:
     def to_arrow(self) -> pa.RecordBatch:
         """Converts the table to a pyarrow `RecordBatch`"""
         return self._table.to_arrow()
+
+    def to_arrow_with_errors(self) -> tuple[pa.RecordBatch, CellErrors | None]:
+        """Converts the table to a pyarrow `RecordBatch` with error information.
+
+        Stores the positions of any values that cannot be parsed as the specified type and were
+        therefore converted to None.
+        """
+        rb, cell_errors = self._table.to_arrow_with_errors()
+        if not cell_errors.errors:
+            return (rb, None)
+        return (rb, cell_errors)
 
     def to_pandas(self) -> "pd.DataFrame":
         """Converts the table to a Pandas `DataFrame`.
@@ -428,7 +441,11 @@ class ExcelReader:
         n_rows: int | None = None,
         schema_sample_rows: int | None = 1_000,
         dtype_coercion: Literal["coerce", "strict"] = "coerce",
-        use_columns: list[str] | list[int] | str | None = None,
+        use_columns: list[str]
+        | list[int]
+        | str
+        | Callable[[ColumnInfoNoDtype], bool]
+        | None = None,
         dtypes: DType | DTypeMap | None = None,
     ) -> pa.RecordBatch:
         """Loads a sheet eagerly by index or name.
@@ -531,25 +548,24 @@ def read_excel(source: Path | str | bytes) -> ExcelReader:
     return ExcelReader(_read_excel(source))
 
 
-def create_writer(file_path: str | Path) -> "ExcelWriter":
+def create_writer(file_path: str | Path, *, constant_memory: bool = False) -> "ExcelWriter":
     """Creates a new Excel writer.
 
     Requires the 'writer' feature to be enabled.
 
     :param file_path: The path where the Excel file will be saved
+    :param constant_memory: Enable streaming constant-memory mode for very large worksheets
     :return: An ExcelWriter instance
     """
     if not _WRITER_AVAILABLE:
         raise ImportError(
             "Writing functionality is not available. "
-            "Please reinstall with writer support: pip install fastexcel-rw[writer] "
-            "or build with: maturin develop --features writer"
+            "Please reinstall fastexcel-rw or rebuild with: maturin develop --features writer"
         )
 
-    if isinstance(file_path, Path):
-        file_path = str(file_path)
+    file_path = expanduser(file_path)
 
-    return create_excel_writer(file_path)
+    return create_excel_writer(file_path, constant_memory=constant_memory)
 
 
 __all__ = (
@@ -560,14 +576,18 @@ __all__ = (
     ## Python types
     "DType",
     "DTypeMap",
+    "SheetVisible",
     # Excel reader
     "ExcelReader",
     # Excel sheet
     "ExcelSheet",
+    # Excel table
+    "ExcelTable",
     # Column metadata
     "DTypeFrom",
     "ColumnNameFrom",
     "ColumnInfo",
+    "ColumnInfoNoDtype",
     # Parse error information
     "CellError",
     "CellErrors",

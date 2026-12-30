@@ -4,17 +4,17 @@ use std::{
 };
 
 use arrow::{pyarrow::ToPyArrow, record_batch::RecordBatch};
-use pyo3::{Bound, IntoPyObjectExt, PyAny, PyResult, Python, pyclass, pymethods};
+use pyo3::{pyclass, pymethods, Bound, IntoPyObjectExt, PyAny, PyResult, Python};
 
 use calamine::{
-    Data, DataRef, HeaderRow, Range, Reader, ReaderRef, Sheet as CalamineSheet, Sheets, Table,
-    open_workbook_auto, open_workbook_auto_from_rs,
+    open_workbook_auto, open_workbook_auto_from_rs, Data, DataRef, HeaderRow, Range, Reader,
+    ReaderRef, Sheet as CalamineSheet, Sheets, Table,
 };
 
 use crate::{
-    data::{ExcelSheetData, record_batch_from_data_and_columns},
+    data::{record_batch_from_data_and_columns, ExcelSheetData},
     error::{
-        ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult, py_errors::IntoPyResult,
+        py_errors::IntoPyResult, ErrorContext, FastExcelError, FastExcelErrorKind, FastExcelResult,
     },
     types::{
         dtype::{DTypeCoercion, DTypes},
@@ -27,8 +27,8 @@ use crate::{
 use pyo3::types::PyString;
 
 use super::excelsheet::{
-    ExcelSheet, Header, Pagination, SelectedColumns,
     column_info::{build_available_columns_info, finalize_column_info},
+    ExcelSheet, Header, Pagination, SelectedColumns,
 };
 use super::table::ExcelTable;
 
@@ -134,6 +134,19 @@ impl ExcelReader {
         })
     }
 
+    pub(crate) fn try_from_bytes(bytes: Vec<u8>) -> FastExcelResult<Self> {
+        let cursor = Cursor::new(bytes);
+        let sheets = open_workbook_auto_from_rs(cursor)
+            .map_err(|err| FastExcelErrorKind::CalamineError(err).into())
+            .with_context(|| "Could not open workbook from bytes")?;
+        let sheet_metadata = sheets.sheets_metadata().to_owned();
+        Ok(Self {
+            sheets: ExcelSheets::Bytes(sheets),
+            sheet_metadata,
+            source: "bytes".to_owned(),
+        })
+    }
+
     fn load_sheet_eager(
         data: &ExcelSheetData,
         pagination: Pagination,
@@ -148,7 +161,7 @@ impl ExcelReader {
             let upper_bound = data.height();
             if let Some(n_rows) = pagination.n_rows() {
                 // minimum value between (offset+n_rows) and the data's height
-                std::cmp::min(offset + n_rows, upper_bound)
+                std::cmp::min(offset.saturating_add(n_rows), upper_bound)
             } else {
                 upper_bound
             }
@@ -200,44 +213,45 @@ impl ExcelReader {
         let selected_columns = Self::build_selected_columns(use_columns).into_pyresult()?;
 
         if eager && self.sheets.supports_by_ref() {
-            let range = self
-                .sheets
-                .with_header_row(calamine_header_row)
-                .worksheet_range_ref(&sheet_meta.name)
+            let rb = py
+                .allow_threads(|| {
+                    let range = self
+                        .sheets
+                        .with_header_row(calamine_header_row)
+                        .worksheet_range_ref(&sheet_meta.name)?;
+                    let pagination = Pagination::new(skip_rows.unwrap_or(0), n_rows, &range)?;
+                    Self::load_sheet_eager(
+                        &range.into(),
+                        pagination,
+                        header,
+                        schema_sample_rows,
+                        &selected_columns,
+                        dtypes.as_ref(),
+                        &dtype_coercion,
+                    )
+                })
                 .into_pyresult()?;
-            let pagination =
-                Pagination::new(skip_rows.unwrap_or(0), n_rows, &range).into_pyresult()?;
-            Self::load_sheet_eager(
-                &range.into(),
-                pagination,
-                header,
-                schema_sample_rows,
-                &selected_columns,
-                dtypes.as_ref(),
-                &dtype_coercion,
-            )
-            .into_pyresult()
-            .and_then(|rb| rb.to_pyarrow(py))
-            .map(|py_object| py_object.into_bound(py))
+            rb.to_pyarrow(py).map(|py_object| py_object.into_bound(py))
         } else {
-            let range = self
-                .sheets
-                .with_header_row(calamine_header_row)
-                .worksheet_range(&sheet_meta.name)
+            let sheet = py
+                .allow_threads(|| {
+                    let range = self
+                        .sheets
+                        .with_header_row(calamine_header_row)
+                        .worksheet_range(&sheet_meta.name)?;
+                    let pagination = Pagination::new(skip_rows.unwrap_or(0), n_rows, &range)?;
+                    ExcelSheet::try_new(
+                        sheet_meta,
+                        range.into(),
+                        header,
+                        pagination,
+                        schema_sample_rows,
+                        dtype_coercion,
+                        selected_columns,
+                        dtypes,
+                    )
+                })
                 .into_pyresult()?;
-            let pagination =
-                Pagination::new(skip_rows.unwrap_or(0), n_rows, &range).into_pyresult()?;
-            let sheet = ExcelSheet::try_new(
-                sheet_meta,
-                range.into(),
-                header,
-                pagination,
-                schema_sample_rows,
-                dtype_coercion,
-                selected_columns,
-                dtypes,
-            )
-            .into_pyresult()?;
 
             if eager {
                 sheet.to_arrow(py)
@@ -264,27 +278,28 @@ impl ExcelReader {
     ) -> PyResult<Bound<'py, PyAny>> {
         let selected_columns = Self::build_selected_columns(use_columns).into_pyresult()?;
 
-        let table = self.sheets.get_table(&name).into_pyresult()?;
-        let header = {
-            match (column_names, header_row) {
-                (None, None) => Header::With(table.columns().into()),
-                (None, Some(row)) => Header::At(row),
-                (Some(column_names), _) => Header::With(column_names),
-            }
-        };
+        let excel_table = py
+            .allow_threads(|| {
+                let table = self.sheets.get_table(&name)?;
+                let header = match (column_names, header_row) {
+                    (None, None) => Header::With(table.columns().into()),
+                    (None, Some(row)) => Header::At(row),
+                    (Some(column_names), _) => Header::With(column_names),
+                };
 
-        let pagination = Pagination::new(skip_rows, n_rows, table.data()).into_pyresult()?;
+                let pagination = Pagination::new(skip_rows, n_rows, table.data())?;
 
-        let excel_table = ExcelTable::try_new(
-            table,
-            header,
-            pagination,
-            schema_sample_rows,
-            dtype_coercion,
-            selected_columns,
-            dtypes,
-        )
-        .into_pyresult()?;
+                ExcelTable::try_new(
+                    table,
+                    header,
+                    pagination,
+                    schema_sample_rows,
+                    dtype_coercion,
+                    selected_columns,
+                    dtypes,
+                )
+            })
+            .into_pyresult()?;
 
         if eager {
             Ok(excel_table.to_arrow(py)?.into_bound(py))
@@ -298,16 +313,7 @@ impl TryFrom<&[u8]> for ExcelReader {
     type Error = FastExcelError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        let cursor = Cursor::new(bytes.to_vec());
-        let sheets = open_workbook_auto_from_rs(cursor)
-            .map_err(|err| FastExcelErrorKind::CalamineError(err).into())
-            .with_context(|| "Could not open workbook from bytes")?;
-        let sheet_metadata = sheets.sheets_metadata().to_owned();
-        Ok(Self {
-            sheets: ExcelSheets::Bytes(sheets),
-            sheet_metadata,
-            source: "bytes".to_owned(),
-        })
+        Self::try_from_bytes(bytes.to_vec())
     }
 }
 
@@ -318,8 +324,13 @@ impl ExcelReader {
     }
 
     #[pyo3(signature = (sheet_name = None))]
-    pub fn table_names(&mut self, sheet_name: Option<&str>) -> PyResult<Vec<String>> {
-        self.sheets.table_names(sheet_name).into_pyresult()
+    pub fn table_names(
+        &mut self,
+        py: Python<'_>,
+        sheet_name: Option<&str>,
+    ) -> PyResult<Vec<String>> {
+        py.allow_threads(|| self.sheets.table_names(sheet_name))
+            .into_pyresult()
     }
 
     #[pyo3(signature = (
@@ -403,7 +414,7 @@ impl ExcelReader {
     #[pyo3(signature = (
         name,
         *,
-        header_row = 0,
+        header_row = None,
         column_names = None,
         skip_rows = 0,
         n_rows = None,

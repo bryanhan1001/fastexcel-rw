@@ -39,7 +39,7 @@ chrono = { version = "^0.4.41", default-features = false }
 log = "0.4.27"
 pyo3 = { version = "^0.24.2", features = ["abi3-py39"] }
 pyo3-log = "^0.12.4"
-rust_xlsxwriter = { version = "0.89.0", optional = true }
+rust_xlsxwriter = { version = "0.89.0", optional = true, features = ["constant_memory"] }
 
 [dev-dependencies]
 pretty_assertions = "^1.4.1"
@@ -49,9 +49,14 @@ rstest = { version = "^0.25.0", default-features = false }
 # https://pyo3.rs/v0.22.3/faq.html#i-cant-run-cargo-test-or-i-cant-build-in-a-cargo-workspace-im-having-linker-issues-like-symbol-not-found-or-undefined-reference-to-_pyexc_systemerror
 [features]
 extension-module = ["pyo3/extension-module"]
-default = ["extension-module"]
+default = ["extension-module", "writer"]
 # feature for tests only. This makes Python::with_gil auto-initialize Python
 # interpreters, which allows us to instantiate Python objects in tests
 # (see https://pyo3.rs/v0.22.3/features#auto-initialize)
 tests = ["pyo3/auto-initialize"]
 writer = ["rust_xlsxwriter"]
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

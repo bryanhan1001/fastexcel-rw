@@ -1,19 +1,19 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fmt::{Debug, Display},
+    collections::HashMap,
+    fmt::{Debug, Display, Write},
     str::FromStr,
-    sync::OnceLock,
 };
 
 use arrow::datatypes::{DataType as ArrowDataType, TimeUnit};
 use calamine::{CellErrorType, CellType, DataType, Range};
 use log::warn;
 use pyo3::{
-    Bound, FromPyObject, IntoPyObject, IntoPyObjectRef, PyAny, PyResult, Python,
-    prelude::PyAnyMethods, types::PyString,
+    prelude::{PyAnyMethods, PyDictMethods},
+    types::{PyDict, PyString},
+    Bound, FromPyObject, IntoPyObject, IntoPyObjectRef, PyAny, PyErr, PyResult, Python,
 };
 
-use crate::error::{FastExcelError, FastExcelErrorKind, FastExcelResult, py_errors::IntoPyResult};
+use crate::error::{py_errors::IntoPyResult, FastExcelError, FastExcelErrorKind, FastExcelResult};
 
 use super::idx_or_name::IdxOrName;
 
@@ -50,9 +50,9 @@ impl FromStr for DType {
     }
 }
 
-impl Display for DType {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
+impl DType {
+    pub(crate) const fn as_str(&self) -> &'static str {
+        match self {
             DType::Null => "null",
             DType::Int => "int",
             DType::Float => "float",
@@ -61,7 +61,37 @@ impl Display for DType {
             DType::DateTime => "datetime",
             DType::Date => "date",
             DType::Duration => "duration",
-        })
+        }
+    }
+
+    const fn bit(self) -> u8 {
+        match self {
+            DType::Null => 1 << 0,
+            DType::Int => 1 << 1,
+            DType::Float => 1 << 2,
+            DType::String => 1 << 3,
+            DType::Bool => 1 << 4,
+            DType::DateTime => 1 << 5,
+            DType::Date => 1 << 6,
+            DType::Duration => 1 << 7,
+        }
+    }
+}
+
+const ALL_DTYPES: [DType; 8] = [
+    DType::Null,
+    DType::Int,
+    DType::Float,
+    DType::String,
+    DType::Bool,
+    DType::DateTime,
+    DType::Date,
+    DType::Duration,
+];
+
+impl Display for DType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -73,7 +103,7 @@ impl<'py> IntoPyObject<'py> for DType {
     type Error = std::convert::Infallible;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        self.to_string().into_pyobject(py)
+        Ok(PyString::new(py, self.as_str()))
     }
 }
 impl<'py> IntoPyObject<'py> for &DType {
@@ -84,7 +114,7 @@ impl<'py> IntoPyObject<'py> for &DType {
     type Error = std::convert::Infallible;
 
     fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
-        self.to_string().into_pyobject(py)
+        Ok(PyString::new(py, self.as_str()))
     }
 }
 
@@ -102,7 +132,71 @@ impl FromPyObject<'_> for DType {
     }
 }
 
-pub(crate) type DTypeMap = HashMap<IdxOrName, DType>;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DTypeMap {
+    by_idx: HashMap<usize, DType>,
+    by_name: HashMap<String, DType>,
+}
+
+impl DTypeMap {
+    pub(crate) fn get_by_idx(&self, idx: usize) -> Option<DType> {
+        self.by_idx.get(&idx).copied()
+    }
+
+    pub(crate) fn get_by_name(&self, name: &str) -> Option<DType> {
+        self.by_name.get(name).copied()
+    }
+}
+
+impl FromPyObject<'_> for DTypeMap {
+    fn extract_bound(ob: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let raw: HashMap<IdxOrName, DType> = ob.extract()?;
+        let mut by_idx = HashMap::new();
+        let mut by_name = HashMap::new();
+        for (key, dtype) in raw {
+            match key {
+                IdxOrName::Idx(idx) => {
+                    by_idx.insert(idx, dtype);
+                }
+                IdxOrName::Name(name) => {
+                    by_name.insert(name, dtype);
+                }
+            }
+        }
+        Ok(Self { by_idx, by_name })
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &DTypeMap {
+    type Target = PyDict;
+
+    type Output = Bound<'py, Self::Target>;
+
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        let dict = PyDict::new(py);
+        for (&idx, &dtype) in &self.by_idx {
+            dict.set_item(idx, dtype.as_str())?;
+        }
+        for (name, &dtype) in &self.by_name {
+            dict.set_item(name, dtype.as_str())?;
+        }
+        Ok(dict)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for DTypeMap {
+    type Target = PyDict;
+
+    type Output = Bound<'py, Self::Target>;
+
+    type Error = PyErr;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        (&self).into_pyobject(py)
+    }
+}
 
 #[derive(IntoPyObject, IntoPyObjectRef)]
 pub(crate) enum DTypes {
@@ -179,11 +273,31 @@ impl FromPyObject<'_> for DTypeCoercion {
     }
 }
 
-/// All the possible string values that should be considered as NULL
-const NULL_STRING_VALUES: [&str; 19] = [
-    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan", "1.#IND", "1.#QNAN",
-    "<NA>", "N/A", "NA", "NULL", "NaN", "None", "n/a", "nan", "null",
-];
+#[inline]
+fn is_null_string(s: &str) -> bool {
+    s.len() <= 8
+        && matches!(
+            s,
+            "" | "#N/A"
+                | "#N/A N/A"
+                | "#NA"
+                | "-1.#IND"
+                | "-1.#QNAN"
+                | "-NaN"
+                | "-nan"
+                | "1.#IND"
+                | "1.#QNAN"
+                | "<NA>"
+                | "N/A"
+                | "NA"
+                | "NULL"
+                | "NaN"
+                | "None"
+                | "n/a"
+                | "nan"
+                | "null"
+        )
+}
 
 fn get_cell_dtype<DT: CellType + Debug + DataType>(
     data: &Range<DT>,
@@ -199,7 +313,7 @@ fn get_cell_dtype<DT: CellType + Debug + DataType>(
     } else if cell.is_float() {
         Ok(DType::Float)
     } else if cell.is_string() {
-        if NULL_STRING_VALUES.contains(&cell.get_string().unwrap()) {
+        if is_null_string(cell.get_string().unwrap()) {
             Ok(DType::Null)
         } else {
             Ok(DType::String)
@@ -256,29 +370,24 @@ fn get_cell_dtype<DT: CellType + Debug + DataType>(
     }
 }
 
-static FLOAT_TYPES_CELL: OnceLock<HashSet<DType>> = OnceLock::new();
-static INT_TYPES_CELL: OnceLock<HashSet<DType>> = OnceLock::new();
-static STRING_TYPES_CELL: OnceLock<HashSet<DType>> = OnceLock::new();
+const INT_MASK: u8 = DType::Int.bit() | DType::Bool.bit();
+const FLOAT_MASK: u8 = DType::Int.bit() | DType::Float.bit() | DType::Bool.bit();
+const STRING_MASK: u8 = DType::Bool.bit()
+    | DType::Int.bit()
+    | DType::Float.bit()
+    | DType::String.bit()
+    | DType::DateTime.bit()
+    | DType::Date.bit();
 
-fn float_types() -> &'static HashSet<DType> {
-    FLOAT_TYPES_CELL.get_or_init(|| HashSet::from([DType::Int, DType::Float, DType::Bool]))
+fn mask_to_dtypes(mask: u8) -> Vec<DType> {
+    ALL_DTYPES
+        .into_iter()
+        .filter(|dtype| (mask & dtype.bit()) != 0)
+        .collect()
 }
 
-fn int_types() -> &'static HashSet<DType> {
-    INT_TYPES_CELL.get_or_init(|| HashSet::from([DType::Int, DType::Bool]))
-}
-
-fn string_types() -> &'static HashSet<DType> {
-    STRING_TYPES_CELL.get_or_init(|| {
-        HashSet::from([
-            DType::Bool,
-            DType::Int,
-            DType::Float,
-            DType::String,
-            DType::DateTime,
-            DType::Date,
-        ])
-    })
+fn single_dtype_from_mask(mask: u8) -> DType {
+    ALL_DTYPES[mask.trailing_zeros() as usize]
 }
 
 pub(crate) fn get_dtype_for_column<DT: CellType + Debug + DataType>(
@@ -288,14 +397,15 @@ pub(crate) fn get_dtype_for_column<DT: CellType + Debug + DataType>(
     col: usize,
     dtype_coercion: &DTypeCoercion,
 ) -> FastExcelResult<DType> {
-    let mut column_types = (start_row..end_row)
-        .map(|row| get_cell_dtype(data, row, col))
-        .collect::<FastExcelResult<HashSet<_>>>()?;
+    let mut mask: u8 = 0;
+    for row in start_row..end_row {
+        mask |= get_cell_dtype(data, row, col)?.bit();
+    }
 
     // All columns are nullable anyway so we're not taking Null into account here
-    column_types.remove(&DType::Null);
+    mask &= !DType::Null.bit();
 
-    if column_types.is_empty() {
+    if mask == 0 {
         // If no type apart from NULL was found, fallback to string except if the column is empty
         if start_row == end_row {
             Ok(DType::Null)
@@ -303,7 +413,8 @@ pub(crate) fn get_dtype_for_column<DT: CellType + Debug + DataType>(
             warn!("Could not determine dtype for column {col}, falling back to string");
             Ok(DType::String)
         }
-    } else if matches!(dtype_coercion, &DTypeCoercion::Strict) && column_types.len() != 1 {
+    } else if matches!(dtype_coercion, &DTypeCoercion::Strict) && mask.count_ones() != 1 {
+        let column_types = mask_to_dtypes(mask);
         // If dtype coercion is strict and we do not have a single dtype, it's an error
         Err(
             FastExcelErrorKind::UnsupportedColumnTypeCombination(format!(
@@ -311,19 +422,20 @@ pub(crate) fn get_dtype_for_column<DT: CellType + Debug + DataType>(
             ))
             .into(),
         )
-    } else if column_types.len() == 1 {
+    } else if mask.count_ones() == 1 {
         // If a single non-null type was found, return it
-        Ok(column_types.into_iter().next().unwrap())
-    } else if column_types.is_subset(int_types()) {
+        Ok(single_dtype_from_mask(mask))
+    } else if (mask & !INT_MASK) == 0 {
         // If every cell in the column can be converted to an int, return int64
         Ok(DType::Int)
-    } else if column_types.is_subset(float_types()) {
+    } else if (mask & !FLOAT_MASK) == 0 {
         // If every cell in the column can be converted to a float, return Float64
         Ok(DType::Float)
-    } else if column_types.is_subset(string_types()) {
+    } else if (mask & !STRING_MASK) == 0 {
         // If every cell in the column can be converted to a string, return Utf8
         Ok(DType::String)
     } else {
+        let column_types = mask_to_dtypes(mask);
         // NOTE: Not being too smart about multi-types columns for now
         Err(
             FastExcelErrorKind::UnsupportedColumnTypeCombination(format!("{column_types:?}"))
@@ -350,11 +462,18 @@ pub(crate) fn get_dtype_for_column<DT: CellType + Debug + DataType>(
 ///
 /// We do not distinguish between wide cells and standard cells here, so we retain at most
 /// nine digits after the decimal point and trim any trailing zeros.
+pub(crate) fn excel_float_to_string_into(x: f64, buf: &mut String) {
+    buf.clear();
+    let _ = write!(buf, "{x:.9}");
+    let trimmed_len = buf.trim_end_matches('0').trim_end_matches('.').len();
+    buf.truncate(trimmed_len);
+}
+
+#[cfg(test)]
 pub(crate) fn excel_float_to_string(x: f64) -> String {
-    format!("{x:.9}")
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_string()
+    let mut buf = String::with_capacity(24);
+    excel_float_to_string_into(x, &mut buf);
+    buf
 }
 
 #[cfg(test)]

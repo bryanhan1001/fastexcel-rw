@@ -14,6 +14,8 @@ from pytest_mock import MockerFixture
 
 from utils import path_for_fixture
 
+PD_STRING_DTYPE = pd.Series(["a"]).dtype
+
 
 @pytest.fixture
 def expected_data() -> dict[str, list[Any]]:
@@ -127,7 +129,7 @@ def test_sheet_with_mixed_dtypes_and_sample_rows(expected_data: dict[str, list[A
     [
         ("int", [123456, 44333, 44333, 87878, 87878], "int64", pl.Int64),
         ("float", [123456.0, 44333.0, 44333.0, 87878.0, 87878.0], "float64", pl.Float64),
-        ("string", ["123456", "44333", "44333", "87878", "87878"], "object", pl.Utf8),
+        ("string", ["123456", "44333", "44333", "87878", "87878"], PD_STRING_DTYPE, pl.Utf8),
         ("boolean", [True] * 5, "bool", pl.Boolean),
         (
             "datetime",
@@ -149,7 +151,7 @@ def test_sheet_with_mixed_dtypes_specify_dtypes(
     dtype_by_index: bool,
     dtype: fastexcel_rw.DType,
     expected_data: list[Any],
-    expected_pd_dtype: str,
+    expected_pd_dtype: Any,
     expected_pl_dtype: pl.DataType,
 ) -> None:
     dtypes: fastexcel_rw.DTypeMap = {0: dtype} if dtype_by_index else {"Employee ID": dtype}
@@ -172,16 +174,16 @@ def test_sheet_with_mixed_dtypes_specify_dtypes(
         (None, datetime(2023, 7, 21), "datetime64[ms]", pl.Datetime),
         ({"Date": "datetime"}, datetime(2023, 7, 21), "datetime64[ms]", pl.Datetime),
         ({"Date": "date"}, date(2023, 7, 21), "object", pl.Date),
-        ({"Date": "string"}, "2023-07-21 00:00:00", "object", pl.Utf8),
+        ({"Date": "string"}, "2023-07-21 00:00:00", PD_STRING_DTYPE, pl.Utf8),
         ({2: "datetime"}, datetime(2023, 7, 21), "datetime64[ms]", pl.Datetime),
         ({2: "date"}, date(2023, 7, 21), "object", pl.Date),
-        ({2: "string"}, "2023-07-21 00:00:00", "object", pl.Utf8),
+        ({2: "string"}, "2023-07-21 00:00:00", PD_STRING_DTYPE, pl.Utf8),
     ],
 )
 def test_sheet_datetime_conversion(
     dtypes: fastexcel_rw.DTypeMap | None,
     expected: Any,
-    expected_pd_dtype: str,
+    expected_pd_dtype: Any,
     expected_pl_dtype: pl.DataType,
 ) -> None:
     excel_reader = fastexcel_rw.read_excel(path_for_fixture("fixture-multi-dtypes-columns.xlsx"))
@@ -212,7 +214,7 @@ def test_dtype_coercion_behavior__coerce(
     )
 
     pd_df = sheet.to_pandas()
-    assert pd_df["Mixed dates"].dtype == "object"
+    assert pd_df["Mixed dates"].dtype == PD_STRING_DTYPE
     assert pd_df["Mixed dates"].to_list() == ["2023-07-21 00:00:00"] * 6 + ["July 23rd"] * 3
 
     pl_df = pl.from_arrow(data=sheet)
@@ -484,7 +486,11 @@ def test_to_arrow_with_errors(
     rb, cell_errors = excel_reader.load_sheet(0, dtypes={"Column": dtype}).to_arrow_with_errors()
 
     pd_df = rb.to_pandas()
-    assert pd_df["Column"].replace(np.nan, None).to_list() == expected_data
+    if pd.api.types.is_string_dtype(pd_df["Column"].dtype):
+        actual_pd = [None if pd.isna(v) else v for v in pd_df["Column"]]
+    else:
+        actual_pd = pd_df["Column"].replace(np.nan, None).to_list()
+    assert actual_pd == expected_data
 
     def item_to_polars(item: Any):
         if isinstance(item, pd.Timestamp):

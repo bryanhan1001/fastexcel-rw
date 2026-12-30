@@ -3,7 +3,7 @@
 fastexcel_rw Writer Example
 
 This example demonstrates how to use fastexcel_rw's writer functionality to create Excel files.
-Requires writer feature: pip install fastexcel_rw[writer]
+The writer feature is enabled by default (or build with: maturin develop --features writer).
 """
 
 import sys
@@ -12,7 +12,7 @@ from pathlib import Path
 try:
     from fastexcel_rw import create_writer, read_excel
 except ImportError:
-    print("Please install fastexcel_rw: pip install fastexcel_rw[writer]")
+    print("Please install fastexcel_rw or build with: maturin develop --features writer")
     sys.exit(1)
 
 

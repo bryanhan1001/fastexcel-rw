@@ -65,14 +65,7 @@ jobs:
           
           # Build the package
           echo "Building fastexcel_rw package..."
-          if ! maturin develop -E pandas,polars; then
-            echo "Build failed, creating placeholder docs..."
-            mkdir -p docs
-            echo "# fastexcel_rw Documentation" > docs/index.html
-            echo "<p>Documentation build failed - package could not be built</p>" >> docs/index.html
-            echo "<p>Please check the build logs for more details</p>" >> docs/index.html
-            exit 0
-          fi
+          maturin develop -E pandas,polars
           
           # Generate documentation
           echo "Generating documentation..."

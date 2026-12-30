@@ -6,23 +6,12 @@ from __future__ import annotations
 
 import fastexcel_rw
 import pytest
+from readers import pyxl_read, xlrd_read
 
 
 def fastexcel_read(file_path: str):
     """Read Excel file using fastexcel_rw"""
     return fastexcel_rw.read_excel(file_path).load_sheet(0).to_polars()
-
-
-def pyxl_read(file_path: str):
-    """Read Excel file using pyxl (placeholder)"""
-    # This is a placeholder - actual implementation would go here
-    raise NotImplementedError("pyxl reading not implemented")
-
-
-def xlrd_read(file_path: str):
-    """Read Excel file using xlrd (placeholder)"""
-    # This is a placeholder - actual implementation would go here
-    raise NotImplementedError("xlrd reading not implemented")
 
 
 @pytest.fixture

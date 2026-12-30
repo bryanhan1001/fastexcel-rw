@@ -50,41 +50,34 @@ maturin build --features writer
 ### Writing Excel Files
 
 ```python
-import fastexcel
+import fastexcel_rw
 
-# Create writer
-writer = fastexcel.create_excel_writer("output.xlsx")
-
-# Write data with headers
-data = [
-    ["Alice", 25, "New York"],
-    ["Bob", 30, "Los Angeles"],
-    ["Charlie", 35, "Chicago"]
-]
-headers = ["Name", "Age", "City"]
-writer.write_sheet_data(data, "Sheet1", headers)
-
-# Save file
-writer.save()
+# Create writer (supports context manager)
+with fastexcel_rw.create_writer("output.xlsx") as writer:
+    data = [
+        ["Alice", 25, "New York"],
+        ["Bob", 30, "Los Angeles"],
+        ["Charlie", 35, "Chicago"],
+    ]
+    headers = ["Name", "Age", "City"]
+    writer.write_sheet_data(data, "Sheet1", headers)
 ```
 
-### Writing DataFrames
+### Writing DataFrames / Arrow
 
 ```python
 import pandas as pd
-import fastexcel
+import fastexcel_rw
 
-# Create DataFrame
 df = pd.DataFrame({
-    'Name': ['Alice', 'Bob', 'Charlie'],
-    'Age': [25, 30, 35],
-    'City': ['New York', 'Los Angeles', 'Chicago']
+    "Name": ["Alice", "Bob", "Charlie"],
+    "Age": [25, 30, 35],
+    "City": ["New York", "Los Angeles", "Chicago"],
 })
 
-# Write to Excel
-writer = fastexcel.create_excel_writer("dataframe.xlsx")
-writer.write_dataframe(df, "Sheet1")
-writer.save()
+# Supports pandas DataFrame, Polars DataFrame, PyArrow Table / RecordBatch
+with fastexcel_rw.create_writer("dataframe.xlsx") as writer:
+    writer.write_dataframe(df, "Sheet1")
 ```
 
 ## 🔄 Reading Excel Files
@@ -92,10 +85,9 @@ writer.save()
 The original reading functionality remains unchanged:
 
 ```python
-import fastexcel
+import fastexcel_rw
 
-# Read Excel file
-excel_file = fastexcel.read_excel("data.xlsx")
+excel_file = fastexcel_rw.read_excel("data.xlsx")
 sheet = excel_file.load_sheet_by_name("Sheet1")
 data = sheet.to_arrow()
 ```

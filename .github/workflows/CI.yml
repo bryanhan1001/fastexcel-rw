@@ -131,7 +131,7 @@ jobs:
       with:
         manylinux: auto
         command: build
-        args: "-o dist"
+        args: "-o dist --features writer"
         target: ${{ steps.target.outputs.target }}
 
     - name: Upload wheels

@@ -28,7 +28,7 @@ def test_sheet_with_different_time_types() -> None:
     assert pd_df.dtypes.to_dict() == {
         # the dtype for a date is object
         "date": np.dtype("object"),
-        "datestr": np.dtype("object"),
+        "datestr": pd.Series(["a"]).dtype,
         "time": np.dtype("timedelta64[ms]"),
         "datetime": np.dtype("datetime64[ms]"),
     }

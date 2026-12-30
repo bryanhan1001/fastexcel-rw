@@ -1,15 +1,20 @@
+use std::fmt::{Debug, Write};
 use std::sync::Arc;
 
 use arrow::{
-    array::{Array, NullArray, RecordBatch},
+    array::{
+        Array, BooleanBuilder, Date32Builder, DurationMillisecondBuilder, Float64Builder,
+        Int64Builder, NullArray, RecordBatch, StringBuilder, TimestampMillisecondBuilder,
+    },
     datatypes::{Field, Schema},
 };
-use calamine::{Data as CalData, DataRef as CalDataRef, DataType, Range};
+use calamine::{CellType, Data as CalData, DataRef as CalDataRef, DataType, Range};
+use chrono::NaiveDate;
 
 use crate::{
     error::{ErrorContext, FastExcelErrorKind, FastExcelResult},
     types::{
-        dtype::{DType, DTypeCoercion, get_dtype_for_column},
+        dtype::{excel_float_to_string_into, get_dtype_for_column, DType, DTypeCoercion},
         python::excelsheet::column_info::ColumnInfo,
         python::excelsheet::{CellError, CellErrors},
     },
@@ -73,424 +78,305 @@ impl<'a> From<Range<CalDataRef<'a>>> for ExcelSheetData<'a> {
     }
 }
 
-mod array_impls {
-    use std::fmt::Debug;
-    use std::sync::Arc;
+enum ColumnBuilder {
+    Null {
+        len: usize,
+    },
+    Bool {
+        builder: BooleanBuilder,
+        errors: Vec<CellError>,
+    },
+    Int {
+        builder: Int64Builder,
+        errors: Vec<CellError>,
+    },
+    Float {
+        builder: Float64Builder,
+        errors: Vec<CellError>,
+    },
+    String {
+        builder: StringBuilder,
+        errors: Vec<CellError>,
+    },
+    Date {
+        builder: Date32Builder,
+        errors: Vec<CellError>,
+    },
+    DateTime {
+        builder: TimestampMillisecondBuilder,
+        errors: Vec<CellError>,
+    },
+    Duration {
+        builder: DurationMillisecondBuilder,
+        errors: Vec<CellError>,
+    },
+}
 
-    use arrow::array::{
-        Array, BooleanArray, Date32Array, DurationMillisecondArray, Float64Array, Int64Array,
-        StringArray, TimestampMillisecondArray,
-    };
-    use calamine::{CellType, DataType, Range};
-    use chrono::NaiveDate;
+#[inline]
+fn convert_cell<DT: CellType + DataType + Debug, T, const COLLECT_ERRORS: bool>(
+    cell: Option<&DT>,
+    row: usize,
+    col: usize,
+    offset: usize,
+    expected: &str,
+    errors: &mut Vec<CellError>,
+    convert: impl FnOnce(&DT) -> Option<T>,
+) -> Option<T> {
+    let cell = cell?;
+    if COLLECT_ERRORS && cell.is_empty() {
+        return None;
+    }
+    match convert(cell) {
+        Some(value) => Some(value),
+        None => {
+            if COLLECT_ERRORS {
+                errors.push(CellError {
+                    position: (row, col),
+                    row_offset: offset,
+                    detail: format!("Expected {expected} but got '{cell:?}'"),
+                });
+            }
+            None
+        }
+    }
+}
 
-    use crate::types::{dtype::excel_float_to_string, python::excelsheet::CellError};
-
-    // TODO: DRY duplicated code between create and create...with_errors functions
-    pub(crate) fn create_boolean_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(BooleanArray::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if let Some(b) = cell.get_bool() {
-                    Some(b)
-                } else if let Some(i) = cell.get_int() {
-                    Some(i != 0)
-                }
-                // clippy formats else if let Some(blah) = ... { Some(x) } else { None } to the .map form
-                else {
-                    cell.get_float().map(|f| f != 0.0)
-                }
-            })
-        })))
+impl ColumnBuilder {
+    fn new(dtype: DType, len: usize) -> Self {
+        match dtype {
+            DType::Null => Self::Null { len },
+            DType::Bool => Self::Bool {
+                builder: BooleanBuilder::with_capacity(len),
+                errors: Vec::new(),
+            },
+            DType::Int => Self::Int {
+                builder: Int64Builder::with_capacity(len),
+                errors: Vec::new(),
+            },
+            DType::Float => Self::Float {
+                builder: Float64Builder::with_capacity(len),
+                errors: Vec::new(),
+            },
+            DType::String => Self::String {
+                builder: StringBuilder::with_capacity(len, len.saturating_mul(8)),
+                errors: Vec::new(),
+            },
+            DType::Date => Self::Date {
+                builder: Date32Builder::with_capacity(len),
+                errors: Vec::new(),
+            },
+            DType::DateTime => Self::DateTime {
+                builder: TimestampMillisecondBuilder::with_capacity(len),
+                errors: Vec::new(),
+            },
+            DType::Duration => Self::Duration {
+                builder: DurationMillisecondBuilder::with_capacity(len),
+                errors: Vec::new(),
+            },
+        }
     }
 
-    pub(crate) fn create_boolean_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn push<DT: CellType + DataType + Debug, const COLLECT_ERRORS: bool>(
+        &mut self,
+        cell: Option<&DT>,
+        row: usize,
         col: usize,
         offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-
-        let arr = Arc::new(BooleanArray::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if cell.is_empty() {
-                    None
-                } else if let Some(b) = cell.get_bool() {
-                    Some(b)
-                } else if let Some(i) = cell.get_int() {
-                    Some(i != 0)
-                } else if let Some(f) = cell.get_float() {
-                    Some(f != 0.0)
-                } else {
-                    cell_errors.push(CellError {
-                        position: (row, col),
-                        row_offset: offset,
-                        detail: format!("Expected boolean but got '{:?}", cell),
-                    });
-                    None
-                }
-            })
-        })));
-
-        (arr, cell_errors)
-    }
-
-    pub(crate) fn create_int_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(Int64Array::from_iter(
-            (offset..limit).map(|row| data.get((row, col)).and_then(|cell| cell.as_i64())),
-        ))
-    }
-
-    pub(crate) fn create_int_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-
-        let arr = Arc::new(Int64Array::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if cell.is_empty() {
-                    None
-                } else {
-                    match cell.as_i64() {
-                        Some(value) => Some(value),
-                        None => {
-                            cell_errors.push(CellError {
-                                position: (row, col),
-                                row_offset: offset,
-                                detail: format!("Expected int but got '{:?}'", cell),
-                            });
-                            None
+        epoch: NaiveDate,
+        buf: &mut String,
+    ) {
+        match self {
+            Self::Null { .. } => {}
+            Self::Bool { builder, errors } => {
+                let val = convert_cell::<DT, bool, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "boolean",
+                    errors,
+                    |c| {
+                        if let Some(b) = c.get_bool() {
+                            Some(b)
+                        } else if let Some(i) = c.get_int() {
+                            Some(i != 0)
+                        } else {
+                            c.get_float().map(|f| f != 0.0)
                         }
-                    }
-                }
-            })
-        })));
-        (arr, cell_errors)
-    }
-
-    pub(crate) fn create_float_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(Float64Array::from_iter(
-            (offset..limit).map(|row| data.get((row, col)).and_then(|cell| cell.as_f64())),
-        ))
-    }
-
-    pub(crate) fn create_float_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-
-        let arr = Arc::new(Float64Array::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if cell.is_empty() {
-                    None
-                } else {
-                    match cell.as_f64() {
-                        Some(value) => Some(value),
-                        None => {
-                            cell_errors.push(CellError {
-                                position: (row, col),
-                                row_offset: offset,
-                                detail: format!("Expected float but got '{:?}'", cell),
-                            });
-                            None
-                        }
-                    }
-                }
-            })
-        })));
-        (arr, cell_errors)
-    }
-
-    pub(crate) fn create_string_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(StringArray::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if cell.is_string() {
-                    cell.get_string().map(str::to_string)
-                } else if cell.is_datetime() {
-                    cell.get_datetime()
-                        .and_then(|dt| dt.as_datetime())
-                        .map(|dt| dt.to_string())
-                } else if cell.is_datetime_iso() {
-                    cell.get_datetime_iso().map(str::to_string)
-                } else if cell.is_bool() {
-                    cell.get_bool().map(|v| v.to_string())
-                } else if cell.is_float() {
-                    cell.get_float().map(excel_float_to_string)
-                } else {
-                    cell.as_string()
-                }
-            })
-        })))
-    }
-
-    pub(crate) fn create_string_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-
-        let arr = Arc::new(StringArray::from_iter((offset..limit).map(|row| {
-            data.get((row, col)).and_then(|cell| {
-                if cell.is_empty() {
-                    None
+                    },
+                );
+                builder.append_option(val);
+            }
+            Self::Int { builder, errors } => {
+                let val = convert_cell::<DT, i64, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "int",
+                    errors,
+                    DataType::as_i64,
+                );
+                builder.append_option(val);
+            }
+            Self::Float { builder, errors } => {
+                let val = convert_cell::<DT, f64, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "float",
+                    errors,
+                    DataType::as_f64,
+                );
+                builder.append_option(val);
+            }
+            Self::String { builder, errors } => {
+                let Some(cell) = cell else {
+                    builder.append_null();
+                    return;
+                };
+                if COLLECT_ERRORS && cell.is_empty() {
+                    builder.append_null();
                 } else if cell.is_string() {
-                    cell.get_string().map(str::to_string)
+                    if let Some(s) = cell.get_string() {
+                        builder.append_value(s);
+                    } else {
+                        builder.append_null();
+                    }
                 } else if cell.is_datetime() {
-                    cell.get_datetime()
-                        .and_then(|dt| dt.as_datetime())
-                        .map(|dt| dt.to_string())
+                    if let Some(dt) = cell.get_datetime().and_then(|dt| dt.as_datetime()) {
+                        buf.clear();
+                        let _ = write!(buf, "{dt}");
+                        builder.append_value(&*buf);
+                    } else {
+                        builder.append_null();
+                    }
                 } else if cell.is_datetime_iso() {
-                    cell.get_datetime_iso().map(str::to_string)
+                    if let Some(s) = cell.get_datetime_iso() {
+                        builder.append_value(s);
+                    } else {
+                        builder.append_null();
+                    }
                 } else if cell.is_bool() {
-                    cell.get_bool().map(|v| v.to_string())
+                    if let Some(b) = cell.get_bool() {
+                        builder.append_value(if b { "true" } else { "false" });
+                    } else {
+                        builder.append_null();
+                    }
                 } else if cell.is_float() {
-                    cell.get_float().map(excel_float_to_string)
+                    if let Some(f) = cell.get_float() {
+                        excel_float_to_string_into(f, buf);
+                        builder.append_value(&*buf);
+                    } else {
+                        builder.append_null();
+                    }
                 } else {
                     match cell.as_string() {
-                        Some(value) => Some(value),
+                        Some(value) => builder.append_value(&value),
                         None => {
-                            cell_errors.push(CellError {
-                                position: (row, col),
-                                row_offset: offset,
-                                detail: format!("Expected string but got '{:?}'", cell),
-                            });
-                            None
+                            if COLLECT_ERRORS && !cell.is_empty() {
+                                errors.push(CellError {
+                                    position: (row, col),
+                                    row_offset: offset,
+                                    detail: format!("Expected string but got '{cell:?}'"),
+                                });
+                            }
+                            builder.append_null();
                         }
                     }
                 }
-            })
-        })));
-
-        (arr, cell_errors)
-    }
-
-    fn duration_type_to_i64<DT: CellType + DataType>(caldt: &DT) -> Option<i64> {
-        caldt.as_duration().map(|d| d.num_milliseconds())
-    }
-
-    pub(crate) fn create_date_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        Arc::new(Date32Array::from_iter((offset..limit).map(|row| {
-            data.get((row, col))
-                .and_then(|caldate| caldate.as_date())
-                .and_then(|date| i32::try_from(date.signed_duration_since(epoch).num_days()).ok())
-        })))
-    }
-
-    pub(crate) fn create_date_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-
-        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
-        let arr = Arc::new(Date32Array::from_iter((offset..limit).map(|row| {
-            data.get((row, col))
-                .and_then(|cell| {
-                    if cell.is_empty() {
-                        None
-                    } else {
-                        match cell.as_date() {
-                            Some(value) => Some(value),
-                            None => {
-                                cell_errors.push(CellError {
-                                    position: (row, col),
-                                    row_offset: offset,
-                                    detail: format!("Expected date but got '{:?}'", cell),
-                                });
-                                None
-                            }
-                        }
-                    }
-                })
-                .and_then(|date| i32::try_from(date.signed_duration_since(epoch).num_days()).ok())
-        })));
-
-        (arr, cell_errors)
-    }
-
-    pub(crate) fn create_datetime_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(TimestampMillisecondArray::from_iter((offset..limit).map(
-            |row| {
-                data.get((row, col))
-                    .and_then(|caldt| caldt.as_datetime())
-                    .map(|dt| dt.and_utc().timestamp_millis())
-            },
-        )))
-    }
-
-    pub(crate) fn create_datetime_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-        let arr = Arc::new(TimestampMillisecondArray::from_iter((offset..limit).map(
-            |row| {
-                data.get((row, col))
-                    .and_then(|cell| {
-                        if cell.is_empty() {
-                            None
-                        } else {
-                            match cell.as_datetime() {
-                                Some(value) => Some(value),
-                                None => {
-                                    cell_errors.push(CellError {
-                                        position: (row, col),
-                                        row_offset: offset,
-                                        detail: format!("Expected datetime but got '{:?}'", cell),
-                                    });
-                                    None
-                                }
-                            }
-                        }
-                    })
-                    .map(|dt| dt.and_utc().timestamp_millis())
-            },
-        )));
-        (arr, cell_errors)
-    }
-
-    pub(crate) fn create_duration_array<DT: CellType + DataType>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> Arc<dyn Array> {
-        Arc::new(DurationMillisecondArray::from_iter(
-            (offset..limit).map(|row| data.get((row, col)).and_then(duration_type_to_i64)),
-        ))
-    }
-
-    pub(crate) fn create_duration_array_with_errors<DT: CellType + DataType + Debug>(
-        data: &Range<DT>,
-        col: usize,
-        offset: usize,
-        limit: usize,
-    ) -> (Arc<dyn Array>, Vec<CellError>) {
-        let mut cell_errors = vec![];
-        let arr = Arc::new(DurationMillisecondArray::from_iter((offset..limit).map(
-            |row| {
-                data.get((row, col)).and_then(|cell| {
-                    if cell.is_empty() {
-                        None
-                    } else {
-                        match duration_type_to_i64(cell) {
-                            Some(value) => Some(value),
-                            None => {
-                                cell_errors.push(CellError {
-                                    position: (row, col),
-                                    row_offset: offset,
-                                    detail: format!("Expected duration but got '{:?}'", cell),
-                                });
-                                None
-                            }
-                        }
-                    }
-                })
-            },
-        )));
-        (arr, cell_errors)
-    }
-}
-
-/// Creates a function that will dispatch ExcelData to the generic create_x_array implementation
-macro_rules! create_array_function {
-    ($func_name:ident) => {
-        pub(crate) fn $func_name(
-            data: &ExcelSheetData,
-            col: usize,
-            offset: usize,
-            limit: usize,
-        ) -> Arc<dyn Array> {
-            match data {
-                ExcelSheetData::Owned(range) => array_impls::$func_name(range, col, offset, limit),
-                ExcelSheetData::Ref(range) => array_impls::$func_name(range, col, offset, limit),
+            }
+            Self::Date { builder, errors } => {
+                let val = convert_cell::<DT, NaiveDate, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "date",
+                    errors,
+                    DataType::as_date,
+                )
+                .and_then(|date| i32::try_from(date.signed_duration_since(epoch).num_days()).ok());
+                builder.append_option(val);
+            }
+            Self::DateTime { builder, errors } => {
+                let val = convert_cell::<DT, chrono::NaiveDateTime, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "datetime",
+                    errors,
+                    DataType::as_datetime,
+                )
+                .map(|dt| dt.and_utc().timestamp_millis());
+                builder.append_option(val);
+            }
+            Self::Duration { builder, errors } => {
+                let val = convert_cell::<DT, i64, COLLECT_ERRORS>(
+                    cell,
+                    row,
+                    col,
+                    offset,
+                    "duration",
+                    errors,
+                    |c| c.as_duration().map(|d| d.num_milliseconds()),
+                );
+                builder.append_option(val);
             }
         }
-    };
-}
+    }
 
-macro_rules! create_array_function_with_errors {
-    ($func_name:ident) => {
-        pub(crate) fn $func_name(
-            data: &ExcelSheetData,
-            col: usize,
-            offset: usize,
-            limit: usize,
-        ) -> (Arc<dyn Array>, Vec<CellError>) {
-            match data {
-                ExcelSheetData::Owned(range) => array_impls::$func_name(range, col, offset, limit),
-                ExcelSheetData::Ref(range) => array_impls::$func_name(range, col, offset, limit),
-            }
+    fn append_null(&mut self) {
+        match self {
+            Self::Null { .. } => {}
+            Self::Bool { builder, .. } => builder.append_null(),
+            Self::Int { builder, .. } => builder.append_null(),
+            Self::Float { builder, .. } => builder.append_null(),
+            Self::String { builder, .. } => builder.append_null(),
+            Self::Date { builder, .. } => builder.append_null(),
+            Self::DateTime { builder, .. } => builder.append_null(),
+            Self::Duration { builder, .. } => builder.append_null(),
         }
-    };
+    }
+
+    fn finish(self) -> (Arc<dyn Array>, Vec<CellError>) {
+        match self {
+            Self::Null { len } => (Arc::new(NullArray::new(len)), Vec::new()),
+            Self::Bool {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::Int {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::Float {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::String {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::Date {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::DateTime {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+            Self::Duration {
+                mut builder,
+                errors,
+            } => (Arc::new(builder.finish()), errors),
+        }
+    }
 }
-
-create_array_function!(create_boolean_array);
-create_array_function!(create_string_array);
-create_array_function!(create_int_array);
-create_array_function!(create_float_array);
-create_array_function!(create_datetime_array);
-create_array_function!(create_date_array);
-create_array_function!(create_duration_array);
-
-create_array_function_with_errors!(create_boolean_array_with_errors);
-create_array_function_with_errors!(create_int_array_with_errors);
-create_array_function_with_errors!(create_float_array_with_errors);
-create_array_function_with_errors!(create_string_array_with_errors);
-create_array_function_with_errors!(create_date_array_with_errors);
-create_array_function_with_errors!(create_datetime_array_with_errors);
-create_array_function_with_errors!(create_duration_array_with_errors);
-
-pub(crate) use array_impls::create_boolean_array as create_boolean_array_from_range;
-pub(crate) use array_impls::create_date_array as create_date_array_from_range;
-pub(crate) use array_impls::create_datetime_array as create_datetime_array_from_range;
-pub(crate) use array_impls::create_duration_array as create_duration_array_from_range;
-pub(crate) use array_impls::create_float_array as create_float_array_from_range;
-pub(crate) use array_impls::create_int_array as create_int_array_from_range;
-pub(crate) use array_impls::create_string_array as create_string_array_from_range;
 
 /// Converts a list of ColumnInfo to an arrow Schema
 pub(crate) fn selected_columns_to_schema(columns: &[ColumnInfo]) -> Schema {
@@ -498,18 +384,19 @@ pub(crate) fn selected_columns_to_schema(columns: &[ColumnInfo]) -> Schema {
     Schema::new(fields)
 }
 
-/// Creates an arrow RecordBatch from an Iterator over (column_name, column data tuples) and an arrow schema
+/// Creates an arrow RecordBatch from an Iterator over (column_name, column data tuples).
+/// `schema_fn` is only invoked when the iterator is empty.
 pub(crate) fn record_batch_from_name_array_iterator<
     'a,
     I: Iterator<Item = (&'a str, Arc<dyn Array>)>,
 >(
     iter: I,
-    schema: Schema,
+    schema_fn: impl FnOnce() -> Schema,
 ) -> FastExcelResult<RecordBatch> {
     let mut iter = iter.peekable();
     // If the iterable is empty, try_from_iter returns an Err
     if iter.peek().is_none() {
-        Ok(RecordBatch::new_empty(Arc::new(schema)))
+        Ok(RecordBatch::new_empty(Arc::new(schema_fn())))
     } else {
         // We use `try_from_iter_with_nullable` because `try_from_iter` relies on `array.null_count() > 0;`
         // to determine if the array is nullable. This is not the case for `NullArray` which has no nulls.
@@ -520,6 +407,94 @@ pub(crate) fn record_batch_from_name_array_iterator<
         .map_err(|err| FastExcelErrorKind::ArrowError(err.to_string()).into())
         .with_context(|| "could not create RecordBatch from iterable")
     }
+}
+
+/// Builds an Arrow `RecordBatch` in a single row-major pass over `Range` for optimal cache locality.
+fn build_record_batch_from_range<DT: CellType + DataType + Debug, const COLLECT_ERRORS: bool>(
+    columns: &[ColumnInfo],
+    data: &Range<DT>,
+    offset: usize,
+    limit: usize,
+) -> FastExcelResult<(RecordBatch, Vec<CellError>)> {
+    if columns.is_empty() {
+        return Ok((
+            RecordBatch::new_empty(Arc::new(selected_columns_to_schema(columns))),
+            Vec::new(),
+        ));
+    }
+
+    let len = limit.saturating_sub(offset);
+    let mut builders: Vec<(usize, ColumnBuilder)> = columns
+        .iter()
+        .map(|col_info| (col_info.index(), ColumnBuilder::new(*col_info.dtype(), len)))
+        .collect();
+
+    if len > 0 {
+        let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).unwrap();
+        let mut buf = String::with_capacity(32);
+        let mut rows_seen = 0usize;
+
+        for (rel_row, row_slice) in data.rows().skip(offset).take(len).enumerate() {
+            let row = offset + rel_row;
+            rows_seen += 1;
+            for (col_idx, col_builder) in &mut builders {
+                col_builder.push::<DT, COLLECT_ERRORS>(
+                    row_slice.get(*col_idx),
+                    row,
+                    *col_idx,
+                    offset,
+                    epoch,
+                    &mut buf,
+                );
+            }
+        }
+
+        if rows_seen < len {
+            for _ in rows_seen..len {
+                for (_, col_builder) in &mut builders {
+                    col_builder.append_null();
+                }
+            }
+        }
+    }
+
+    let mut cell_errors = Vec::new();
+    let mut named_arrays: Vec<(&str, Arc<dyn Array>)> = Vec::with_capacity(columns.len());
+    for (col_info, (_, col_builder)) in columns.iter().zip(builders.into_iter()) {
+        let (array, col_errors) = col_builder.finish();
+        if COLLECT_ERRORS {
+            cell_errors.extend(col_errors);
+        }
+        named_arrays.push((col_info.name.as_str(), array));
+    }
+
+    let record_batch = record_batch_from_name_array_iterator(named_arrays.into_iter(), || {
+        selected_columns_to_schema(columns)
+    })?;
+
+    Ok((record_batch, cell_errors))
+}
+
+/// Creates an arrow `RecordBatch` directly from a calamine `Range`.
+pub(crate) fn record_batch_from_range_and_columns<DT: CellType + DataType + Debug>(
+    columns: &[ColumnInfo],
+    data: &Range<DT>,
+    offset: usize,
+    limit: usize,
+) -> FastExcelResult<RecordBatch> {
+    let (rb, _) = build_record_batch_from_range::<DT, false>(columns, data, offset, limit)?;
+    Ok(rb)
+}
+
+/// Creates an arrow `RecordBatch` and `CellErrors` directly from a calamine `Range`.
+pub(crate) fn record_batch_from_range_and_columns_with_errors<DT: CellType + DataType + Debug>(
+    columns: &[ColumnInfo],
+    data: &Range<DT>,
+    offset: usize,
+    limit: usize,
+) -> FastExcelResult<(RecordBatch, CellErrors)> {
+    let (rb, errors) = build_record_batch_from_range::<DT, true>(columns, data, offset, limit)?;
+    Ok((rb, CellErrors { errors }))
 }
 
 /// Creates an arrow `RecordBatch` from `ExcelSheetData`. Expects the following parameters:
@@ -533,26 +508,14 @@ pub(crate) fn record_batch_from_data_and_columns(
     offset: usize,
     limit: usize,
 ) -> FastExcelResult<RecordBatch> {
-    let schema = selected_columns_to_schema(columns);
-    let iter = columns.iter().map(|column_info| {
-        let col_idx = column_info.index();
-        let dtype = *column_info.dtype();
-        (
-            column_info.name.as_str(),
-            match dtype {
-                DType::Null => Arc::new(NullArray::new(limit - offset)),
-                DType::Int => create_int_array(data, col_idx, offset, limit),
-                DType::Float => create_float_array(data, col_idx, offset, limit),
-                DType::String => create_string_array(data, col_idx, offset, limit),
-                DType::Bool => create_boolean_array(data, col_idx, offset, limit),
-                DType::DateTime => create_datetime_array(data, col_idx, offset, limit),
-                DType::Date => create_date_array(data, col_idx, offset, limit),
-                DType::Duration => create_duration_array(data, col_idx, offset, limit),
-            },
-        )
-    });
-
-    record_batch_from_name_array_iterator(iter, schema)
+    match data {
+        ExcelSheetData::Owned(range) => {
+            record_batch_from_range_and_columns(columns, range, offset, limit)
+        }
+        ExcelSheetData::Ref(range) => {
+            record_batch_from_range_and_columns(columns, range, offset, limit)
+        }
+    }
 }
 
 pub(crate) fn record_batch_from_data_and_columns_with_errors(
@@ -561,39 +524,12 @@ pub(crate) fn record_batch_from_data_and_columns_with_errors(
     offset: usize,
     limit: usize,
 ) -> FastExcelResult<(RecordBatch, CellErrors)> {
-    let schema = selected_columns_to_schema(columns);
-
-    let mut cell_errors = vec![];
-
-    let iter = columns.iter().map(|column_info| {
-        let col_idx = column_info.index();
-        let dtype = *column_info.dtype();
-
-        let (array, new_cell_errors) = match dtype {
-            DType::Null => (
-                Arc::new(NullArray::new(limit - offset)) as Arc<dyn arrow::array::Array>,
-                vec![],
-            ),
-            DType::Int => create_int_array_with_errors(data, col_idx, offset, limit),
-            DType::Float => create_float_array_with_errors(data, col_idx, offset, limit),
-            DType::String => create_string_array_with_errors(data, col_idx, offset, limit),
-            DType::Bool => create_boolean_array_with_errors(data, col_idx, offset, limit),
-            DType::DateTime => create_datetime_array_with_errors(data, col_idx, offset, limit),
-            DType::Date => create_date_array_with_errors(data, col_idx, offset, limit),
-            DType::Duration => create_duration_array_with_errors(data, col_idx, offset, limit),
-        };
-
-        cell_errors.extend(new_cell_errors);
-
-        (column_info.name.as_str(), array)
-    });
-
-    let record_batch = record_batch_from_name_array_iterator(iter, schema)?;
-
-    Ok((
-        record_batch,
-        CellErrors {
-            errors: cell_errors,
-        },
-    ))
+    match data {
+        ExcelSheetData::Owned(range) => {
+            record_batch_from_range_and_columns_with_errors(columns, range, offset, limit)
+        }
+        ExcelSheetData::Ref(range) => {
+            record_batch_from_range_and_columns_with_errors(columns, range, offset, limit)
+        }
+    }
 }
