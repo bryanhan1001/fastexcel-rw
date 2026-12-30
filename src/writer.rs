@@ -582,9 +582,74 @@ impl<'a> ArrowCol<'a> {
     }
 }
 
+/// Localizes a single timezone-aware PyArrow Array or ChunkedArray into naive local
+/// timestamps. Tries C++ `pyarrow.compute.local_timestamp` first, and falls back to
+/// Python's `zoneinfo.ZoneInfo` (which uses the `tzdata` package on Windows when Arrow
+/// C++ cannot locate the OS timezone database, e.g. Windows + PyArrow <= 21).
+fn localize_timestamp_column<'py>(
+    py: Python<'py>,
+    pa: &Bound<'py, PyAny>,
+    local_ts: &Bound<'py, PyAny>,
+    col: &Bound<'py, PyAny>,
+    tz_str: &str,
+    unit: &str,
+) -> PyResult<Bound<'py, PyAny>> {
+    if let Ok(localized) = local_ts.call1((col,)) {
+        return Ok(localized);
+    }
+
+    // Fixed offsets ("+08:00", "UTC", "Z") are handled directly in Rust without Python iteration.
+    if parse_fixed_offset_secs(tz_str).is_some() {
+        return Ok(col.clone());
+    }
+
+    // Fallback for IANA timezones via stdlib zoneinfo (supported on Python 3.9+ with tzdata).
+    let Ok(zoneinfo_mod) = py.import(intern!(py, "zoneinfo")) else {
+        return Ok(col.clone());
+    };
+    let Ok(zi) = zoneinfo_mod
+        .getattr(intern!(py, "ZoneInfo"))?
+        .call1((tz_str,))
+    else {
+        return Ok(col.clone());
+    };
+
+    let utc_kwargs = PyDict::new(py);
+    utc_kwargs.set_item("tz", "UTC")?;
+    let utc_type = pa
+        .getattr(intern!(py, "timestamp"))?
+        .call((unit,), Some(&utc_kwargs))?;
+    let utc_col = col.call_method1(intern!(py, "cast"), (utc_type,))?;
+    let utc_vals = utc_col.call_method0(intern!(py, "to_pylist"))?;
+
+    let replace_kwargs = PyDict::new(py);
+    replace_kwargs.set_item("tzinfo", py.None())?;
+    let local_list = PyList::empty(py);
+    for item in utc_vals.try_iter()? {
+        let item = item?;
+        if item.is_none() {
+            local_list.append(py.None())?;
+        } else {
+            let localized_dt = item
+                .call_method1(intern!(py, "astimezone"), (&zi,))?
+                .call_method(intern!(py, "replace"), (), Some(&replace_kwargs))?;
+            local_list.append(localized_dt)?;
+        }
+    }
+
+    let target_unit = if unit == "ns" { "us" } else { unit };
+    let naive_type = pa
+        .getattr(intern!(py, "timestamp"))?
+        .call1((target_unit,))?;
+    let arr_kwargs = PyDict::new(py);
+    arr_kwargs.set_item("type", naive_type)?;
+    pa.getattr(intern!(py, "array"))?
+        .call((local_list,), Some(&arr_kwargs))
+}
+
 /// Converts any timezone-aware timestamp columns in a PyArrow Table or RecordBatch into
-/// naive local wall-clock timestamps using `pyarrow.compute.local_timestamp`, so Excel
-/// receives the intended local time (including IANA timezones & DST).
+/// naive local wall-clock timestamps using `pyarrow.compute.local_timestamp` (with a
+/// `zoneinfo` fallback for Windows environments without an Arrow C++ tzdata directory).
 fn localize_pyarrow_timestamps<'py>(
     py: Python<'py>,
     data: &Bound<'py, PyAny>,
@@ -594,7 +659,7 @@ fn localize_pyarrow_timestamps<'py>(
     let pa_types = pa.getattr(intern!(py, "types"))?;
     let is_timestamp = pa_types.getattr(intern!(py, "is_timestamp"))?;
 
-    let mut tz_cols: Vec<(usize, String)> = Vec::new();
+    let mut tz_cols: Vec<(usize, String, String, String)> = Vec::new();
     for (idx, field_res) in schema.try_iter()?.enumerate() {
         let field = field_res?;
         let ftype = field.getattr(intern!(py, "type"))?;
@@ -602,7 +667,9 @@ fn localize_pyarrow_timestamps<'py>(
             let tz = ftype.getattr(intern!(py, "tz"))?;
             if !tz.is_none() {
                 let name: String = field.getattr(intern!(py, "name"))?.extract()?;
-                tz_cols.push((idx, name));
+                let tz_str: String = tz.extract()?;
+                let unit: String = ftype.getattr(intern!(py, "unit"))?.extract()?;
+                tz_cols.push((idx, name, tz_str, unit));
             }
         }
     }
@@ -617,15 +684,18 @@ fn localize_pyarrow_timestamps<'py>(
     if data.hasattr(intern!(py, "set_column"))? {
         // pyarrow.Table
         let mut table = data.clone();
-        for (idx, name) in tz_cols {
+        for (idx, name, tz_str, unit) in tz_cols {
             let col = table.call_method1(intern!(py, "column"), (idx,))?;
-            let localized = local_ts.call1((col,))?;
+            let localized = localize_timestamp_column(py, &pa, &local_ts, &col, &tz_str, &unit)?;
             table = table.call_method1(intern!(py, "set_column"), (idx, name, localized))?;
         }
         Ok(table)
     } else {
         // pyarrow.RecordBatch
-        let tz_set: HashSet<usize> = tz_cols.into_iter().map(|(idx, _)| idx).collect();
+        let tz_map: std::collections::HashMap<usize, (String, String)> = tz_cols
+            .into_iter()
+            .map(|(idx, _, tz_str, unit)| (idx, (tz_str, unit)))
+            .collect();
         let num_cols: usize = data.getattr(intern!(py, "num_columns"))?.extract()?;
         let new_cols = PyList::empty(py);
         let names = PyList::empty(py);
@@ -633,8 +703,9 @@ fn localize_pyarrow_timestamps<'py>(
             let col = data.call_method1(intern!(py, "column"), (idx,))?;
             let field = schema.call_method1(intern!(py, "field"), (idx,))?;
             names.append(field.getattr(intern!(py, "name"))?)?;
-            if tz_set.contains(&idx) {
-                new_cols.append(local_ts.call1((col,))?)?;
+            if let Some((tz_str, unit)) = tz_map.get(&idx) {
+                let localized = localize_timestamp_column(py, &pa, &local_ts, &col, tz_str, unit)?;
+                new_cols.append(localized)?;
             } else {
                 new_cols.append(col)?;
             }

@@ -243,6 +243,42 @@ class TestExcelWriter:
         assert df["nested"].iloc[0] == "[1, 2, 3]"
         assert "k" in df["struct_col"].iloc[0]
 
+    def test_write_arrow_timezone_zoneinfo_fallback(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ):
+        """Test ZoneInfo fallback when pyarrow.compute.local_timestamp lacks OS tzdata"""
+        import pyarrow.compute as pc
+
+        def _missing_tzdata(_arr):
+            raise pa.ArrowInvalid("Timezone database not found")
+
+        monkeypatch.setattr(pc, "local_timestamp", _missing_tzdata)
+
+        out_path = tmp_path / "arrow_tz_fallback.xlsx"
+        table = pa.table(
+            {
+                "ts_shanghai": pa.array(
+                    [datetime(2024, 1, 1, 0, 0, 0), None, datetime(2024, 6, 1, 12, 0, 0)],
+                    type=pa.timestamp("ns", tz="UTC"),
+                ).cast(pa.timestamp("ns", tz="Asia/Shanghai")),
+                "ts_offset": pa.array(
+                    [datetime(2024, 1, 1, 0, 0, 0), None, datetime(2024, 6, 1, 12, 0, 0)],
+                    type=pa.timestamp("ms", tz="UTC"),
+                ).cast(pa.timestamp("ms", tz="+08:00")),
+            }
+        )
+
+        with create_writer(out_path) as writer:
+            writer.write_arrow(table, "Fallback")
+
+        df = read_excel(out_path).load_sheet_by_name("Fallback").to_pandas()
+        assert df["ts_shanghai"].iloc[0] == pd.Timestamp("2024-01-01 08:00:00")
+        assert pd.isna(df["ts_shanghai"].iloc[1])
+        assert df["ts_shanghai"].iloc[2] == pd.Timestamp("2024-06-01 20:00:00")
+        assert df["ts_offset"].iloc[0] == pd.Timestamp("2024-01-01 08:00:00")
+        assert pd.isna(df["ts_offset"].iloc[1])
+        assert df["ts_offset"].iloc[2] == pd.Timestamp("2024-06-01 20:00:00")
+
     def test_write_sheet_data_numpy_scalars_decimal_and_atomicity(self, tmp_path: Path):
         """Test NumPy scalars, Decimal, and atomic pre-validation on invalid rows"""
         out_path = tmp_path / "numpy_decimal.xlsx"
